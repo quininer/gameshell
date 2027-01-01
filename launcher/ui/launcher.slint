@@ -88,11 +88,14 @@ export component Main inherits Window {
         x: root.width / 2
             + (idx - root.selected-f) * root.slot * (1 + 0.8 * root.page-f)
             - size / 2;
-        y: root.height * 0.44 - size / 2;
+        // The name label hides on a built-in page, so centre there.
+        y: root.height * (0.44 + 0.06 * root.page-f) - size / 2;
         width: size;
         height: size;
         border-radius: size * 0.22;
-        background: app.builtin != "" ? transparent : #232330;
+        background: app.builtin != "" && idx == root.selected
+            ? transparent
+            : #232330;
         border-width: app.builtin != "" ? size * 0.02 : 0;
         border-color: #3a3a4a;
         clip: true;
@@ -144,7 +147,7 @@ export component Main inherits Window {
         opacity: 1 - root.page-f;
         x: 0;
         width: 100%;
-        y: root.height * 0.78;
+        y: root.height * 0.72;
         horizontal-alignment: center;
         color: #ececf4;
         font-size: 22px;
