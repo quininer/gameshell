@@ -122,7 +122,9 @@ struct StatusMonitor {
     ui: slint::Weak<Main>,
     clock: Rc<RefCell<slint::Timer>>,
     battery: slint::Timer,
-    volume: slint::Timer,
+    volume_pid: Arc<AtomicU32>,
+    volume_running: Arc<AtomicBool>,
+    volume_sink: Arc<AtomicU32>,
     wifi_pid: Arc<AtomicU32>,
     wifi_running: Arc<AtomicBool>,
 }
@@ -133,7 +135,9 @@ impl StatusMonitor {
             ui: ui.as_weak(),
             clock: Rc::new(RefCell::new(slint::Timer::default())),
             battery: slint::Timer::default(),
-            volume: slint::Timer::default(),
+            volume_pid: Arc::new(AtomicU32::new(0)),
+            volume_running: Arc::new(AtomicBool::new(false)),
+            volume_sink: Arc::new(AtomicU32::new(0)),
             wifi_pid: Arc::new(AtomicU32::new(0)),
             wifi_running: Arc::new(AtomicBool::new(false)),
         }
@@ -142,24 +146,28 @@ impl StatusMonitor {
     fn start(&self) {
         self.tick_clock();
         self.update_battery();
-        self.update_volume();
+        if let Some(ui) = self.ui.upgrade() {
+            refresh_default_sink(&self.volume_sink, &ui);
+        }
         let weak = self.ui.clone();
+        let sink = self.volume_sink.clone();
         self.battery.start(slint::TimerMode::Repeated, Duration::from_secs(60), move || {
             let Some(ui) = weak.upgrade() else { return };
             update_battery(&ui);
+            refresh_default_sink(&sink, &ui);
         });
-        let weak = self.ui.clone();
-        self.volume.start(slint::TimerMode::Repeated, Duration::from_secs(10), move || {
-            let Some(ui) = weak.upgrade() else { return };
-            update_volume(&ui);
-        });
+        self.start_volume();
         self.start_wifi();
     }
 
     fn pause(&self) {
         self.clock.borrow().stop();
         self.battery.stop();
-        self.volume.stop();
+        self.volume_running.store(false, Ordering::SeqCst);
+        let pid = self.volume_pid.load(Ordering::SeqCst);
+        if pid != 0 {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
         self.wifi_running.store(false, Ordering::SeqCst);
         let pid = self.wifi_pid.load(Ordering::SeqCst);
         if pid != 0 {
@@ -185,12 +193,6 @@ impl StatusMonitor {
         }
     }
 
-    fn update_volume(&self) {
-        if let Some(ui) = self.ui.upgrade() {
-            update_volume(&ui);
-        }
-    }
-
     /// Follow `iw event` so the wifi bars react immediately; the link is
     /// re-queried on connect, disconnect and scan events.
     fn start_wifi(&self) {
@@ -203,39 +205,17 @@ impl StatusMonitor {
             }
         }
         let ui_weak = self.ui.clone();
-        let pid = self.wifi_pid.clone();
-        let running = self.wifi_running.clone();
-        // Keep stacks far below the 2 MiB THP granularity: a touched 2 MiB VMA
-        // pads resident memory to a whole huge page.
-        let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-            let Ok(mut child) = Command::new("iw")
-                .arg("event")
-                .stdout(Stdio::piped())
-                .spawn()
-            else {
-                running.store(false, Ordering::SeqCst);
-                return;
-            };
-            let mine = child.id();
-            pid.store(mine, Ordering::SeqCst);
-            if !running.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
-                pid.store(0, Ordering::SeqCst);
-                return;
-            }
-            let Some(stdout) = child.stdout.take() else {
-                let _ = child.wait();
-                pid.store(0, Ordering::SeqCst);
-                return;
-            };
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        follow_lines(
+            &["iw", "event"],
+            self.wifi_pid.clone(),
+            self.wifi_running.clone(),
+            move |line| {
                 let line = line.trim();
                 let relevant = line.ends_with("connected")
                     || line.ends_with("disconnected")
                     || line.ends_with("New scan results available");
                 if !relevant {
-                    continue;
+                    return;
                 }
                 let bars = query_bars();
                 let weak = ui_weak.clone();
@@ -245,16 +225,87 @@ impl StatusMonitor {
                     }
                 })
                 .ok();
-            }
-            let _ = child.wait();
-            if pid
-                .compare_exchange(mine, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                running.store(false, Ordering::SeqCst);
-            }
-        });
+            },
+        );
     }
+
+    /// Follow `pw-cli info all --monitor` so volume and mute react immediately;
+    /// only property updates of the default sink's node are applied.
+    fn start_volume(&self) {
+        if self.volume_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ui_weak = self.ui.clone();
+        let sink = self.volume_sink.clone();
+        let mut trace = VolumeTrace::default();
+        follow_lines(
+            // pw-cli block-buffers stdout when it is a pipe.
+            &["stdbuf", "-oL", "pw-cli", "info", "all", "--monitor"],
+            self.volume_pid.clone(),
+            self.volume_running.clone(),
+            move |line| {
+                let Some(event) = trace.feed(line) else { return };
+                if trace.node == 0 || trace.node != sink.load(Ordering::SeqCst) {
+                    return;
+                }
+                let weak = ui_weak.clone();
+                slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    match event {
+                        VolumeEvent::Volume(volume) => ui.set_volume(volume),
+                        VolumeEvent::Muted(muted) => ui.set_volume_muted(muted),
+                    }
+                })
+                .ok();
+            },
+        );
+    }
+}
+
+/// Run `cmd` in a thread and call `on_line` for each stdout line; `pid` tracks
+/// the child so the caller can kill it when `running` is cleared.
+fn follow_lines(
+    cmd: &[&'static str],
+    pid: Arc<AtomicU32>,
+    running: Arc<AtomicBool>,
+    mut on_line: impl FnMut(&str) + Send + 'static,
+) {
+    let cmd = cmd.to_vec();
+    // Keep stacks far below the 2 MiB THP granularity: a touched 2 MiB VMA
+    // pads resident memory to a whole huge page.
+    let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+        let Ok(mut child) = Command::new(cmd[0])
+            .args(&cmd[1..])
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            running.store(false, Ordering::SeqCst);
+            return;
+        };
+        let mine = child.id();
+        pid.store(mine, Ordering::SeqCst);
+        if !running.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            pid.store(0, Ordering::SeqCst);
+            return;
+        }
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.wait();
+            pid.store(0, Ordering::SeqCst);
+            return;
+        };
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            on_line(&line);
+        }
+        let _ = child.wait();
+        if pid
+            .compare_exchange(mine, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            running.store(false, Ordering::SeqCst);
+        }
+    });
 }
 
 fn arm_clock(timer: &Rc<RefCell<slint::Timer>>, weak: &slint::Weak<Main>) {
@@ -337,6 +388,80 @@ fn update_volume(ui: &Main) {
     let Some((volume, muted)) = read_volume() else { return };
     ui.set_volume(volume);
     ui.set_volume_muted(muted);
+}
+
+/// The default audio sink node id from `wpctl list audio sinks`.
+fn read_default_sink() -> Option<u32> {
+    let out = Command::new("wpctl")
+        .args(["list", "audio", "sinks"])
+        .output()
+        .ok()?;
+    for line in str::from_utf8(&out.stdout).ok()?.lines() {
+        let mut fields = line.split('\t');
+        let (Some(id), Some(_), Some(_), Some(default)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if default.starts_with('*') {
+            return id.parse().ok();
+        }
+    }
+    None
+}
+
+/// Re-resolve the default sink and reseed the UI when it changed, so a sink
+/// switch is picked up before the new node's first pw-cli update.
+fn refresh_default_sink(sink: &Arc<AtomicU32>, ui: &Main) {
+    let Some(id) = read_default_sink() else { return };
+    if sink.swap(id, Ordering::SeqCst) != id {
+        update_volume(ui);
+    }
+}
+
+enum VolumeEvent {
+    Volume(f32),
+    Muted(bool),
+}
+
+/// Streaming parser for `pw-cli info all --monitor` output: tracks which
+/// object a property block belongs to and reports audio node volume changes.
+#[derive(Default)]
+struct VolumeTrace {
+    node: u32,
+    is_node: bool,
+}
+
+impl VolumeTrace {
+    fn feed(&mut self, line: &str) -> Option<VolumeEvent> {
+        // Property lines carry a change mark ('*' or ' ') before the tabs.
+        let line = line.trim_start_matches(['*', ' ', '\t']);
+        if let Some(id) = line.strip_prefix("id: ") {
+            self.node = id.parse().ok()?;
+            self.is_node = false;
+            return None;
+        }
+        if let Some(kind) = line.strip_prefix("type: ") {
+            self.is_node = kind.starts_with("PipeWire:Interface:Node/");
+            return None;
+        }
+        if !self.is_node {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix("Audio/volume = \"") {
+            let value = value.strip_suffix('"')?;
+            return value.parse().ok().map(VolumeEvent::Volume);
+        }
+        if let Some(value) = line.strip_prefix("mute = \"") {
+            let value = value.strip_suffix('"')?;
+            return match value {
+                "true" => Some(VolumeEvent::Muted(true)),
+                "false" => Some(VolumeEvent::Muted(false)),
+                _ => None,
+            };
+        }
+        None
+    }
 }
 
 /// The filled wifi bars: 0..4 by signal strength, 0 while disconnected.
@@ -649,6 +774,27 @@ mod tests {
             })
             .collect();
         apply_loaded(ui, &loaded, first, last);
+    }
+
+    #[test]
+    fn volume_trace() {
+        let mut trace = VolumeTrace::default();
+        assert!(trace.feed("\tid: 42").is_none());
+        assert!(!trace.is_node);
+        assert!(trace.feed("\ttype: PipeWire:Interface:Node/3").is_none());
+        assert!(trace.is_node);
+        assert!(matches!(
+            trace.feed("*\t\tAudio/volume = \"0.550000\""),
+            Some(VolumeEvent::Volume(volume)) if (volume - 0.55).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            trace.feed(" \t\tmute = \"true\""),
+            Some(VolumeEvent::Muted(true))
+        ));
+        // Device property blocks must not be reported as node volume.
+        assert!(trace.feed("\tid: 7").is_none());
+        assert!(trace.feed("\ttype: PipeWire:Interface:Device/3").is_none());
+        assert!(trace.feed("*\t\tAudio/volume = \"0.2\"").is_none());
     }
 
     fn save_snapshot(ui: &Main, name: &str) {
