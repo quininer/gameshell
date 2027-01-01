@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread;
+use std::time::Duration;
 
 /// Icons are decoded only for the visible tiles plus this many tiles on each
 /// side of the selection; icons outside that window are dropped again.
@@ -24,8 +25,28 @@ struct Session {
     selected: usize,
 }
 
+/// Applications implemented by the launcher itself; they need no .desktop file.
+#[derive(Clone, Copy)]
+enum Builtin {
+    Clock,
+}
+
+impl Builtin {
+    fn id(self) -> &'static str {
+        match self {
+            Builtin::Clock => "clock",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum AppKind {
+    Builtin(Builtin),
+    Desktop(DesktopEntry),
+}
+
 struct AppInfo {
-    entry: DesktopEntry,
+    kind: AppKind,
     name: SharedString,
     letter: SharedString,
     icon_path: Option<PathBuf>,
@@ -37,25 +58,28 @@ impl Session {
         let entries = desktop::load(&history);
         eprintln!("gameshell: {} applications", entries.len());
         let locales = freedesktop_desktop_entry::get_languages_from_env();
-        let apps = entries
-            .into_iter()
-            .map(|entry| {
-                let name =
-                    entry.name(&locales).map(|n| n.into_owned()).unwrap_or_default();
-                let letter = name
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().collect::<String>())
-                    .unwrap_or_default();
-                let icon_path = icon::resolve(entry.icon().unwrap_or_default());
-                AppInfo {
-                    entry,
-                    name: name.into(),
-                    letter: letter.into(),
-                    icon_path,
-                }
-            })
-            .collect();
+        // Built-in applications occupy their default place at the front.
+        let mut apps = vec![AppInfo {
+            kind: AppKind::Builtin(Builtin::Clock),
+            name: "Clock".into(),
+            letter: "C".into(),
+            icon_path: None,
+        }];
+        apps.extend(entries.into_iter().map(|entry| {
+            let name = entry.name(&locales).map(|n| n.into_owned()).unwrap_or_default();
+            let letter = name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_default();
+            let icon_path = icon::resolve(entry.icon().unwrap_or_default());
+            AppInfo {
+                kind: AppKind::Desktop(entry),
+                name: name.into(),
+                letter: letter.into(),
+                icon_path,
+            }
+        }));
         Session {
             apps,
             history,
@@ -74,7 +98,31 @@ fn main() {
 
     ui.show().expect("show window");
     load_window(&ui, &session.borrow());
+    start_clock(&ui);
     slint::run_event_loop().expect("event loop");
+}
+
+/// Keep the digits of the built-in clock up to date.
+fn start_clock(ui: &Main) {
+    update_clock(ui);
+    let ui_weak = ui.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            update_clock(&ui);
+        }
+    });
+}
+
+fn update_clock(ui: &Main) {
+    let now = jiff::ZonedDateTime::now();
+    let digit = |value: u32| char::from_digit(value, 10).unwrap().to_string().into();
+    let hour = now.hour() as u32;
+    let minute = now.minute() as u32;
+    ui.set_clock_h1(digit(hour / 10));
+    ui.set_clock_h2(digit(hour % 10));
+    ui.set_clock_m1(digit(minute / 10));
+    ui.set_clock_m2(digit(minute % 10));
 }
 
 /// Connect the UI callbacks to the session; the selection lives here because
@@ -116,15 +164,17 @@ fn wire(ui: &Main, session: &Rc<RefCell<Session>>) {
         ui.on_launch(move |index| {
             let index = usize::try_from(index).unwrap_or(0);
             let mut session = session.borrow_mut();
-            let Some(app) = session.apps.get(index) else {
+            let Some(AppKind::Desktop(entry)) =
+                session.apps.get(index).map(|app| app.kind.clone())
+            else {
+                // Built-in applications have nothing to start.
                 return;
             };
-            if let Err(error) = launch::launch(&app.entry) {
-                eprintln!("gameshell: failed to launch {}: {error}", app.entry.id());
+            if let Err(error) = launch::launch(&entry) {
+                eprintln!("gameshell: failed to launch {}: {error}", entry.id());
                 return;
             }
-            let id = app.entry.id().to_owned();
-            session.history.record(&id);
+            session.history.record(entry.id());
             // The just used app moves to the front and becomes the selection.
             let app = session.apps.remove(index);
             session.apps.insert(0, app);
@@ -228,6 +278,10 @@ fn build_model(session: &Session) -> ModelRc<App> {
             name: app.name.clone(),
             letter: app.letter.clone(),
             has_icon: app.icon_path.is_some(),
+            builtin: match &app.kind {
+                AppKind::Builtin(builtin) => builtin.id().into(),
+                AppKind::Desktop(_) => "".into(),
+            },
             icon: slint::Image::default(),
         })
         .collect();
@@ -267,6 +321,7 @@ mod tests {
         ui.set_apps(build_model(&session.borrow()));
         wire(&ui, &session);
         ui.show().expect("show");
+        update_clock(&ui);
         ui.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         load_window_sync(&ui, &session.borrow(), 0);

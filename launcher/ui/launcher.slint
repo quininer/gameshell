@@ -3,6 +3,23 @@ struct App {
     letter: string,
     icon: image,
     has-icon: bool,
+    builtin: string,
+}
+
+component DigitBlock inherits Rectangle {
+    in property <string> digit;
+    in property <length> font;
+    background: #10101a;
+    border-radius: self.height * 0.15;
+    Text {
+        text: digit;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: #ececf4;
+        font-size: parent.font;
+    }
 }
 
 export component Main inherits Window {
@@ -30,6 +47,12 @@ export component Main inherits Window {
         duration: 160ms;
         easing: ease-out;
     }
+
+    // Digits of the built-in clock, refreshed by the launcher
+    in property <string> clock-h1: "0";
+    in property <string> clock-h2: "0";
+    in property <string> clock-m1: "0";
+    in property <string> clock-m2: "0";
 
     keys := FocusScope {
         focus-gained => { root.window-gained(); }
@@ -69,13 +92,22 @@ export component Main inherits Window {
         clip: true;
         opacity: 1 - 0.15 * Math.min(distance, 1) - 0.3 * Math.max(distance - 1, 0);
 
-        if app.has-icon: Image {
+        if app.builtin == "clock": VerticalLayout {
+            alignment: center;
+            padding: size * 0.08;
+            spacing: size * 0.04;
+            DigitBlock { digit: root.clock-h1; font: size * 0.12; height: size * 0.16; }
+            DigitBlock { digit: root.clock-h2; font: size * 0.12; height: size * 0.16; }
+            DigitBlock { digit: root.clock-m1; font: size * 0.12; height: size * 0.16; }
+            DigitBlock { digit: root.clock-m2; font: size * 0.12; height: size * 0.16; }
+        }
+        if app.builtin != "clock" && app.has-icon: Image {
             source: app.icon;
             width: 100%;
             height: 100%;
             image-fit: contain;
         }
-        if !app.has-icon: Text {
+        if app.builtin != "clock" && !app.has-icon: Text {
             text: app.letter;
             width: 100%;
             height: 100%;
