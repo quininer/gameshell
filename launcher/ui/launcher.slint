@@ -55,6 +55,9 @@ export component Main inherits Window {
 
     in property <float> battery-fill: 0;
     in property <bool> battery-charging: false;
+    // Default sink volume 0..1; -1 while unknown.
+    in property <float> volume: -1;
+    in property <bool> volume-muted: false;
     // Filled wifi bars 0..4; -1 while the radio is off or unknown.
     in property <int> wifi-bars: -1;
 
@@ -183,7 +186,7 @@ export component Main inherits Window {
     Rectangle {
         x: root.width - self.width - 12px;
         y: root.height - self.height - 10px;
-        width: 78px;
+        width: 104px;
         height: 24px;
         border-radius: 6px;
         border-width: 2px;
@@ -191,6 +194,66 @@ export component Main inherits Window {
         background: #232330;
         Rectangle {
             x: 8px;
+            y: (parent.height - 12px) / 2;
+            width: 20px;
+            height: 12px;
+            Rectangle {
+                x: 0;
+                y: 3px;
+                width: 4px;
+                height: 6px;
+                background: root.volume < 0
+                    ? #4a4a5a
+                    : root.volume-muted ? #7a7a90 : #ececf4;
+            }
+            Rectangle {
+                x: 4px;
+                y: 2px;
+                width: 3px;
+                height: 8px;
+                background: root.volume < 0
+                    ? #4a4a5a
+                    : root.volume-muted ? #7a7a90 : #ececf4;
+            }
+            Rectangle {
+                x: 7px;
+                y: 1px;
+                width: 3px;
+                height: 10px;
+                background: root.volume < 0
+                    ? #4a4a5a
+                    : root.volume-muted ? #7a7a90 : #ececf4;
+            }
+            Rectangle {
+                x: 10px;
+                y: 0;
+                width: 2px;
+                height: 12px;
+                background: root.volume < 0
+                    ? #4a4a5a
+                    : root.volume-muted ? #7a7a90 : #ececf4;
+            }
+            Rectangle {
+                x: 14px;
+                y: 3px;
+                width: 2px;
+                height: 6px;
+                background: root.volume < 0
+                    ? #4a4a5a
+                    : root.volume > 0 && !root.volume-muted ? #ececf4 : #4a4a5a;
+            }
+            Rectangle {
+                x: 18px;
+                y: 0;
+                width: 2px;
+                height: 12px;
+                background: root.volume < 0
+                    ? #4a4a5a
+                    : root.volume > 0.5 && !root.volume-muted ? #ececf4 : #4a4a5a;
+            }
+        }
+        Rectangle {
+            x: 35px;
             y: (parent.height - 12px) / 2;
             width: 27px;
             height: 12px;
@@ -232,7 +295,7 @@ export component Main inherits Window {
             }
         }
         Rectangle {
-            x: 43px;
+            x: 69px;
             y: (parent.height - 12px) / 2;
             width: 27px;
             height: 12px;

@@ -116,12 +116,13 @@ fn main() {
     slint::run_event_loop().expect("event loop");
 }
 
-/// The status bar sources (clock, battery, wifi bars). They pause while the
+/// The status bar sources (clock, battery, wifi bars, volume). They pause while the
 /// launcher window is covered by another app and resume when it comes back.
 struct StatusMonitor {
     ui: slint::Weak<Main>,
     clock: Rc<RefCell<slint::Timer>>,
     battery: slint::Timer,
+    volume: slint::Timer,
     wifi_pid: Arc<AtomicU32>,
     wifi_running: Arc<AtomicBool>,
 }
@@ -132,6 +133,7 @@ impl StatusMonitor {
             ui: ui.as_weak(),
             clock: Rc::new(RefCell::new(slint::Timer::default())),
             battery: slint::Timer::default(),
+            volume: slint::Timer::default(),
             wifi_pid: Arc::new(AtomicU32::new(0)),
             wifi_running: Arc::new(AtomicBool::new(false)),
         }
@@ -140,10 +142,16 @@ impl StatusMonitor {
     fn start(&self) {
         self.tick_clock();
         self.update_battery();
+        self.update_volume();
         let weak = self.ui.clone();
         self.battery.start(slint::TimerMode::Repeated, Duration::from_secs(60), move || {
             let Some(ui) = weak.upgrade() else { return };
             update_battery(&ui);
+        });
+        let weak = self.ui.clone();
+        self.volume.start(slint::TimerMode::Repeated, Duration::from_secs(10), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            update_volume(&ui);
         });
         self.start_wifi();
     }
@@ -151,6 +159,7 @@ impl StatusMonitor {
     fn pause(&self) {
         self.clock.borrow().stop();
         self.battery.stop();
+        self.volume.stop();
         self.wifi_running.store(false, Ordering::SeqCst);
         let pid = self.wifi_pid.load(Ordering::SeqCst);
         if pid != 0 {
@@ -173,6 +182,12 @@ impl StatusMonitor {
     fn update_battery(&self) {
         if let Some(ui) = self.ui.upgrade() {
             update_battery(&ui);
+        }
+    }
+
+    fn update_volume(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            update_volume(&ui);
         }
     }
 
@@ -302,6 +317,26 @@ fn update_battery(ui: &Main) {
     let Some((percent, charging)) = read_battery() else { return };
     ui.set_battery_fill(percent as f32 / 100.0);
     ui.set_battery_charging(charging);
+}
+
+/// The default sink volume and mute state from `wpctl`; None when the
+/// command is missing or reports nothing usable.
+fn read_volume() -> Option<(f32, bool)> {
+    let out = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    let text = str::from_utf8(&out.stdout).ok()?;
+    let rest = text.trim().strip_prefix("Volume:")?.trim();
+    let muted = rest.contains("[MUTED]");
+    let volume = rest.split_whitespace().next()?.parse().ok()?;
+    Some((volume, muted))
+}
+
+fn update_volume(ui: &Main) {
+    let Some((volume, muted)) = read_volume() else { return };
+    ui.set_volume(volume);
+    ui.set_volume_muted(muted);
 }
 
 /// The filled wifi bars: 0..4 by signal strength, 0 while disconnected.
@@ -577,6 +612,7 @@ mod tests {
         ui.set_battery_fill(0.42);
         ui.set_battery_charging(true);
         ui.set_wifi_bars(3);
+        ui.set_volume(0.65);
         ui.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         load_window_sync(&ui, &session.borrow(), 0);
