@@ -14,6 +14,8 @@ export component Main inherits Window {
     callback launch(int);
     callback select(int);
     callback quit();
+    callback back();
+    callback goto-builtin();
     callback window-gained();
     callback window-lost();
 
@@ -73,7 +75,15 @@ export component Main inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
+                root.back();
+                return accept;
+            }
+            if (event.text == Key.Backspace) {
                 root.quit();
+                return accept;
+            }
+            if (event.text == Key.Home) {
+                root.goto-builtin();
                 return accept;
             }
             reject

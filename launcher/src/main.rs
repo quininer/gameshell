@@ -362,6 +362,47 @@ fn wire(
         });
     }
     {
+        let (session, ui_weak) = (session.clone(), ui_weak.clone());
+        ui.on_back(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let session = session.borrow();
+            let on_builtin = session
+                .apps
+                .get(session.selected)
+                .is_some_and(|app| matches!(app.kind, AppKind::Builtin(_)));
+            if !on_builtin {
+                drop(session);
+                ui.invoke_quit();
+                return;
+            }
+            let Some(pos) = session
+                .apps
+                .iter()
+                .position(|app| matches!(app.kind, AppKind::Desktop(_)))
+            else {
+                return;
+            };
+            drop(session);
+            ui.invoke_select(pos as i32);
+        });
+    }
+    {
+        let (session, ui_weak) = (session.clone(), ui_weak.clone());
+        ui.on_goto_builtin(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let session = session.borrow();
+            let Some(pos) = session
+                .apps
+                .iter()
+                .position(|app| matches!(app.kind, AppKind::Builtin(Builtin::Clock)))
+            else {
+                return;
+            };
+            drop(session);
+            ui.invoke_select(pos as i32);
+        });
+    }
+    {
         let (ui_weak, monitor) = (ui_weak.clone(), monitor.clone());
         ui.on_window_lost(move || {
             monitor.borrow().pause();
