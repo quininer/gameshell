@@ -1261,6 +1261,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gameshell-launcher"
+version = "0.1.0"
+dependencies = [
+ "freedesktop-desktop-entry",
+ "i-slint-backend-testing",
+ "image",
+ "libc",
+ "resvg",
+ "slint",
+ "slint-build",
+]
+
+[[package]]
 name = "gbm"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2176,19 +2189,6 @@ dependencies = [
  "euclid",
  "polycool",
  "smallvec",
-]
-
-[[package]]
-name = "launcher"
-version = "0.1.0"
-dependencies = [
- "freedesktop-desktop-entry",
- "i-slint-backend-testing",
- "image",
- "libc",
- "resvg",
- "slint",
- "slint-build",
 ]
 
 [[package]]
