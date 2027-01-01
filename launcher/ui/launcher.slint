@@ -80,10 +80,6 @@ export component Main inherits Window {
                 root.back();
                 return accept;
             }
-            if (event.text == Key.Backspace) {
-                root.quit();
-                return accept;
-            }
             if (event.text == Key.Home) {
                 root.select(0);
                 return accept;
@@ -198,74 +194,27 @@ export component Main inherits Window {
     Rectangle {
         x: root.width - self.width - 12px;
         y: root.height - self.height - 10px;
-        width: 104px;
+        width: 110px;
         height: 24px;
         border-radius: 6px;
         border-width: 2px;
         border-color: #3a3a4a;
         background: #232330;
-        Rectangle {
+        Text {
             x: 8px;
-            y: (parent.height - 12px) / 2;
-            width: 20px;
-            height: 12px;
-            Rectangle {
-                x: 0;
-                y: 3px;
-                width: 4px;
-                height: 6px;
-                background: root.volume < 0
-                    ? #4a4a5a
-                    : root.volume-muted ? #7a7a90 : #ececf4;
-            }
-            Rectangle {
-                x: 4px;
-                y: 2px;
-                width: 3px;
-                height: 8px;
-                background: root.volume < 0
-                    ? #4a4a5a
-                    : root.volume-muted ? #7a7a90 : #ececf4;
-            }
-            Rectangle {
-                x: 7px;
-                y: 1px;
-                width: 3px;
-                height: 10px;
-                background: root.volume < 0
-                    ? #4a4a5a
-                    : root.volume-muted ? #7a7a90 : #ececf4;
-            }
-            Rectangle {
-                x: 10px;
-                y: 0;
-                width: 2px;
-                height: 12px;
-                background: root.volume < 0
-                    ? #4a4a5a
-                    : root.volume-muted ? #7a7a90 : #ececf4;
-            }
-            Rectangle {
-                x: 14px;
-                y: 3px;
-                width: 2px;
-                height: 6px;
-                background: root.volume < 0
-                    ? #4a4a5a
-                    : root.volume > 0 && !root.volume-muted ? #ececf4 : #4a4a5a;
-            }
-            Rectangle {
-                x: 18px;
-                y: 0;
-                width: 2px;
-                height: 12px;
-                background: root.volume < 0
-                    ? #4a4a5a
-                    : root.volume > 0.5 && !root.volume-muted ? #ececf4 : #4a4a5a;
-            }
+            y: 0;
+            width: 30px;
+            height: 100%;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            color: root.volume < 0
+                ? #4a4a5a
+                : root.volume-muted ? #7a7a90 : #ececf4;
+            font-size: 12px;
+            text: root.volume < 0 ? "--" : Math.round(root.volume * 100) + "%";
         }
         Rectangle {
-            x: 35px;
+            x: 43px;
             y: (parent.height - 12px) / 2;
             width: 27px;
             height: 12px;
@@ -307,7 +256,7 @@ export component Main inherits Window {
             }
         }
         Rectangle {
-            x: 69px;
+            x: 75px;
             y: (parent.height - 12px) / 2;
             width: 27px;
             height: 12px;
