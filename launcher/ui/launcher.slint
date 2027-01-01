@@ -93,6 +93,8 @@ export component Main inherits Window {
         height: size;
         border-radius: size * 0.22;
         background: app.builtin != "" ? transparent : #232330;
+        border-width: app.builtin != "" ? size * 0.02 : 0;
+        border-color: #3a3a4a;
         clip: true;
         opacity: 1 - 0.15 * Math.min(distance, 1) - 0.3 * Math.max(distance - 1, 0);
 
