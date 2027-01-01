@@ -163,17 +163,26 @@ export component Main inherits Window {
         }
     }
 
-    Text {
-        text: root.apps.length > 0 ? root.apps[root.selected].name : "";
+    if root.apps.length > 0: Rectangle {
+        x: root.width * 0.2;
+        y: root.height * 0.68;
+        width: root.width * 0.6;
+        height: root.height * 0.11;
+        border-radius: 12px;
+        border-width: 2px;
+        border-color: #3a3a4a;
         opacity: 1 - root.page-f;
-        x: 0;
-        width: 100%;
-        y: root.height * 0.72;
-        horizontal-alignment: center;
-        color: #ececf4;
-        font-size: 22px;
-        wrap: no-wrap;
-        overflow: elide;
+        Text {
+            text: root.apps[root.selected].name;
+            width: 100%;
+            height: 100%;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            color: #ececf4;
+            font-size: 32px;
+            wrap: no-wrap;
+            overflow: elide;
+        }
     }
 
     if root.apps.length == 0: Text {
