@@ -20,11 +20,11 @@ pub fn launch(entry: &DesktopEntry) -> io::Result<()> {
             command.current_dir(dir);
         }
     }
-    // The launcher keeps no interest in the child: hand the stdio over to
-    // nowhere so a GUI app never inherits the launcher's tty.
+    // stdin/stdout go nowhere so a GUI app never inherits the launcher's
+    // tty; stderr is inherited so startup failures stay visible.
     command.stdin(Stdio::null());
     command.stdout(Stdio::null());
-    command.stderr(Stdio::null());
+    command.stderr(Stdio::inherit());
     command.spawn()?;
     Ok(())
 }
