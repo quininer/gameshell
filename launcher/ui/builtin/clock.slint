@@ -1,15 +1,15 @@
 component DigitBlock inherits Rectangle {
     in property <string> digit;
     in property <length> font;
-    background: #10101a;
-    border-radius: self.height * 0.15;
+    background: transparent;
     Text {
         text: digit;
         width: 100%;
         height: 100%;
         horizontal-alignment: center;
         vertical-alignment: center;
-        color: #ececf4;
+        color: #ffffff;
+        font-weight: 700;
         font-size: parent.font;
     }
 }
@@ -22,15 +22,15 @@ export component ClockTile inherits Rectangle {
     width: 100%;
     height: 100%;
     GridLayout {
-        padding: root.width * 0.08;
-        spacing: root.width * 0.04;
+        padding: root.width * 0.06;
+        spacing: root.width * 0.03;
         Row {
-            DigitBlock { digit: root.h1; font: root.width * 0.3; }
-            DigitBlock { digit: root.h2; font: root.width * 0.3; }
+            DigitBlock { digit: root.h1; font: root.width * 0.34; }
+            DigitBlock { digit: root.h2; font: root.width * 0.34; }
         }
         Row {
-            DigitBlock { digit: root.m1; font: root.width * 0.3; }
-            DigitBlock { digit: root.m2; font: root.width * 0.3; }
+            DigitBlock { digit: root.m1; font: root.width * 0.34; }
+            DigitBlock { digit: root.m2; font: root.width * 0.34; }
         }
     }
 }
