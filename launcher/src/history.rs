@@ -43,7 +43,7 @@ impl History {
             return;
         };
         let ids = self.0.clone();
-        thread::spawn(move || {
+        let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }

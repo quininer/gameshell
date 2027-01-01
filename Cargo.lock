@@ -2454,6 +2454,7 @@ dependencies = [
  "freedesktop-desktop-entry",
  "i-slint-backend-testing",
  "image",
+ "libc",
  "resvg",
  "slint",
  "slint-build",

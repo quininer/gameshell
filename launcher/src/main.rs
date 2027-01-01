@@ -92,6 +92,14 @@ impl Session {
 }
 
 fn main() {
+    // The working set is far below the size where huge pages pay off, and
+    // with THP enabled every touched 2 MiB chunk pads resident memory to a
+    // whole huge page. Opt the process mm out.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+
     let session = Rc::new(RefCell::new(Session::new()));
 
     let ui = Main::new().expect("create ui");
@@ -186,7 +194,9 @@ fn start_wifi(ui: &Main) {
         ui.set_wifi_bars(bars);
     }
     let ui_weak = ui.as_weak();
-    thread::spawn(move || {
+    // Keep stacks far below the 2 MiB THP granularity: a touched 2 MiB VMA
+    // pads resident memory to a whole huge page.
+    let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
         let Ok(mut child) = Command::new("iw")
             .arg("event")
             .stdout(Stdio::piped())
@@ -342,7 +352,7 @@ fn load_window(ui: &Main, session: &Session) {
         .map(|index| (index, session.apps[index].icon_path.clone().unwrap()))
         .collect();
     let ui_weak = ui.as_weak();
-    thread::spawn(move || {
+    let _ = thread::Builder::new().stack_size(512 * 1024).spawn(move || {
         let loaded: Vec<(usize, icon::Raster)> = work
             .iter()
             .filter_map(|(index, path)| icon::load(path).map(|raster| (*index, raster)))
