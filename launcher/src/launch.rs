@@ -25,6 +25,13 @@ pub fn launch(entry: &DesktopEntry) -> io::Result<()> {
     command.stdin(Stdio::null());
     command.stdout(Stdio::null());
     command.stderr(Stdio::inherit());
+    // Own process group: the app survives the launcher exiting or its
+    // terminal signalling the launcher's group.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command.spawn()?;
     Ok(())
 }

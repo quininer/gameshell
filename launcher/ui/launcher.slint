@@ -23,6 +23,7 @@ export component Main inherits Window {
     width: 640px;
     height: 480px;
     no-frame: true;
+    full-screen: true;
     background: #14141a;
     forward-focus: keys;
 
@@ -86,6 +87,10 @@ export component Main inherits Window {
                 return accept;
             }
             if (event.text == Key.Home) {
+                root.select(0);
+                return accept;
+            }
+            if (event.text == Key.Meta) {
                 root.goto-builtin();
                 return accept;
             }
