@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -104,32 +106,159 @@ fn main() {
 
     let ui = Main::new().expect("create ui");
     ui.set_apps(build_model(&session.borrow()));
-    wire(&ui, &session);
+    let monitor = Rc::new(RefCell::new(StatusMonitor::new(&ui)));
+    wire(&ui, &session, &monitor);
     ui.on_quit(|| slint::quit_event_loop().expect("quit event loop"));
 
     ui.show().expect("show window");
     load_window(&ui, &session.borrow());
-    start_clock(&ui);
-    start_status(&ui);
-    start_wifi(&ui);
+    monitor.borrow().start();
     slint::run_event_loop().expect("event loop");
 }
 
-/// Keep the digits of the built-in clock up to date, once per minute on the
-/// minute boundary.
-fn start_clock(ui: &Main) {
-    update_clock(ui);
-    schedule_next_minute(ui.as_weak());
+/// The status bar sources (clock, battery, wifi bars). They pause while the
+/// launcher window is covered by another app and resume when it comes back.
+struct StatusMonitor {
+    ui: slint::Weak<Main>,
+    clock: Rc<RefCell<slint::Timer>>,
+    battery: slint::Timer,
+    wifi_pid: Arc<AtomicU32>,
+    wifi_running: Arc<AtomicBool>,
 }
 
-fn schedule_next_minute(ui_weak: slint::Weak<Main>) {
-    let second = read_clock().map_or(0, |(_, _, second)| second);
-    slint::Timer::single_shot(Duration::from_secs(60 - u64::from(second)), move || {
-        if let Some(ui) = ui_weak.upgrade() {
+impl StatusMonitor {
+    fn new(ui: &Main) -> Self {
+        Self {
+            ui: ui.as_weak(),
+            clock: Rc::new(RefCell::new(slint::Timer::default())),
+            battery: slint::Timer::default(),
+            wifi_pid: Arc::new(AtomicU32::new(0)),
+            wifi_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn start(&self) {
+        self.tick_clock();
+        self.update_battery();
+        let weak = self.ui.clone();
+        self.battery.start(slint::TimerMode::Repeated, Duration::from_secs(60), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            update_battery(&ui);
+        });
+        self.start_wifi();
+    }
+
+    fn pause(&self) {
+        self.clock.borrow().stop();
+        self.battery.stop();
+        self.wifi_running.store(false, Ordering::SeqCst);
+        let pid = self.wifi_pid.load(Ordering::SeqCst);
+        if pid != 0 {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+    }
+
+    fn resume(&self) {
+        self.start();
+    }
+
+    /// Refresh the clock now and arm the next minute-boundary tick.
+    fn tick_clock(&self) {
+        if let Some(ui) = self.ui.upgrade() {
             update_clock(&ui);
         }
-        schedule_next_minute(ui_weak);
-    });
+        arm_clock(&self.clock, &self.ui);
+    }
+
+    fn update_battery(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            update_battery(&ui);
+        }
+    }
+
+    /// Follow `iw event` so the wifi bars react immediately; the link is
+    /// re-queried on connect, disconnect and scan events.
+    fn start_wifi(&self) {
+        if self.wifi_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(bars) = query_bars() {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_wifi_bars(bars);
+            }
+        }
+        let ui_weak = self.ui.clone();
+        let pid = self.wifi_pid.clone();
+        let running = self.wifi_running.clone();
+        // Keep stacks far below the 2 MiB THP granularity: a touched 2 MiB VMA
+        // pads resident memory to a whole huge page.
+        let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+            let Ok(mut child) = Command::new("iw")
+                .arg("event")
+                .stdout(Stdio::piped())
+                .spawn()
+            else {
+                running.store(false, Ordering::SeqCst);
+                return;
+            };
+            let mine = child.id();
+            pid.store(mine, Ordering::SeqCst);
+            if !running.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                pid.store(0, Ordering::SeqCst);
+                return;
+            }
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.wait();
+                pid.store(0, Ordering::SeqCst);
+                return;
+            };
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let line = line.trim();
+                let relevant = line.ends_with("connected")
+                    || line.ends_with("disconnected")
+                    || line.ends_with("New scan results available");
+                if !relevant {
+                    continue;
+                }
+                let bars = query_bars();
+                let weak = ui_weak.clone();
+                slint::invoke_from_event_loop(move || {
+                    if let (Some(ui), Some(bars)) = (weak.upgrade(), bars) {
+                        ui.set_wifi_bars(bars);
+                    }
+                })
+                .ok();
+            }
+            let _ = child.wait();
+            if pid
+                .compare_exchange(mine, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                running.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+}
+
+fn arm_clock(timer: &Rc<RefCell<slint::Timer>>, weak: &slint::Weak<Main>) {
+    let second = read_clock().map_or(0, |(_, _, second)| second);
+    let (timer, weak) = (timer.clone(), weak.clone());
+    let cell = timer.clone();
+    let tick = move || tick_clock(&timer, &weak);
+    cell.borrow().start(
+        slint::TimerMode::SingleShot,
+        Duration::from_secs(60 - u64::from(second)),
+        tick,
+    );
+}
+
+fn tick_clock(timer: &Rc<RefCell<slint::Timer>>, weak: &slint::Weak<Main>) {
+    if let Some(ui) = weak.upgrade() {
+        update_clock(&ui);
+    }
+    arm_clock(timer, weak);
 }
 
 fn read_clock() -> Option<(u32, u32, u32)> {
@@ -149,18 +278,6 @@ fn update_clock(ui: &Main) {
     ui.set_clock_h2(digit(hour % 10));
     ui.set_clock_m1(digit(minute / 10));
     ui.set_clock_m2(digit(minute % 10));
-}
-
-/// Keep the bottom-right battery status up to date.
-fn start_status(ui: &Main) {
-    update_battery(ui);
-    let ui_weak = ui.as_weak();
-    let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::Repeated, Duration::from_secs(60), move || {
-        if let Some(ui) = ui_weak.upgrade() {
-            update_battery(&ui);
-        }
-    });
 }
 
 /// The battery charge and charging state from `upower -b`; None when the
@@ -185,44 +302,6 @@ fn update_battery(ui: &Main) {
     let Some((percent, charging)) = read_battery() else { return };
     ui.set_battery_fill(percent as f32 / 100.0);
     ui.set_battery_charging(charging);
-}
-
-/// Follow `iw event` so the wifi bars react immediately; the link is
-/// re-queried on connect, disconnect and scan events.
-fn start_wifi(ui: &Main) {
-    if let Some(bars) = query_bars() {
-        ui.set_wifi_bars(bars);
-    }
-    let ui_weak = ui.as_weak();
-    // Keep stacks far below the 2 MiB THP granularity: a touched 2 MiB VMA
-    // pads resident memory to a whole huge page.
-    let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-        let Ok(mut child) = Command::new("iw")
-            .arg("event")
-            .stdout(Stdio::piped())
-            .spawn()
-        else {
-            return;
-        };
-        let Some(stdout) = child.stdout.take() else { return };
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let line = line.trim();
-            let relevant = line.ends_with("connected")
-                || line.ends_with("disconnected")
-                || line.ends_with("New scan results available");
-            if !relevant {
-                continue;
-            }
-            let bars = query_bars();
-            let weak = ui_weak.clone();
-            slint::invoke_from_event_loop(move || {
-                if let (Some(ui), Some(bars)) = (weak.upgrade(), bars) {
-                    ui.set_wifi_bars(bars);
-                }
-            })
-            .ok();
-        }
-    });
 }
 
 /// The filled wifi bars: 0..4 by signal strength, 0 while disconnected.
@@ -252,7 +331,11 @@ fn query_bars() -> Option<i32> {
 
 /// Connect the UI callbacks to the session; the selection lives here because
 /// moving it decides which icons have to be loaded or dropped.
-fn wire(ui: &Main, session: &Rc<RefCell<Session>>) {
+fn wire(
+    ui: &Main,
+    session: &Rc<RefCell<Session>>,
+    monitor: &Rc<RefCell<StatusMonitor>>,
+) {
     let ui_weak = ui.as_weak();
     {
         let (session, ui_weak) = (session.clone(), ui_weak.clone());
@@ -271,15 +354,17 @@ fn wire(ui: &Main, session: &Rc<RefCell<Session>>) {
         });
     }
     {
-        let (session, ui_weak) = (session.clone(), ui_weak.clone());
+        let (session, ui_weak, monitor) = (session.clone(), ui_weak.clone(), monitor.clone());
         ui.on_window_gained(move || {
+            monitor.borrow().resume();
             let Some(ui) = ui_weak.upgrade() else { return };
             load_window(&ui, &session.borrow());
         });
     }
     {
-        let ui_weak = ui_weak.clone();
+        let (ui_weak, monitor) = (ui_weak.clone(), monitor.clone());
         ui.on_window_lost(move || {
+            monitor.borrow().pause();
             let Some(ui) = ui_weak.upgrade() else { return };
             free_icons(&ui);
         });
@@ -444,7 +529,8 @@ mod tests {
         let session = Rc::new(RefCell::new(Session::new()));
         let ui = Main::new().expect("create ui");
         ui.set_apps(build_model(&session.borrow()));
-        wire(&ui, &session);
+        let monitor = Rc::new(RefCell::new(StatusMonitor::new(&ui)));
+        wire(&ui, &session, &monitor);
         ui.show().expect("show");
         update_clock(&ui);
         ui.set_battery_fill(0.42);
