@@ -34,9 +34,16 @@ export component Main inherits Window {
         easing: ease-out;
     }
 
-    // The selected built-in takes over the window as a page of its own.
+    // The selected built-in grows into a page that takes over most of the
+    // window; page-f animates the transition.
     property <string> selected-builtin:
         root.apps.length > 0 ? root.apps[root.selected].builtin : "";
+    property <length> page-size: Math.min(root.width, root.height) * 0.8;
+    property <float> page-f: root.selected-builtin != "" ? 1 : 0;
+    animate page-f {
+        duration: 160ms;
+        easing: ease-out;
+    }
 
     // Digits of the built-in clock, refreshed by the launcher
     in property <string> clock-h1: "0";
@@ -69,12 +76,18 @@ export component Main inherits Window {
     }
 
     for app[idx] in root.apps: Rectangle {
-        visible: root.selected-builtin == "";
         property <float> distance: Math.abs(idx - root.selected-f);
         property <float> factor: 1.45 - 0.45 * Math.min(distance, 1)
                                 - 0.18 * Math.max(distance - 1, 0);
-        property <length> size: root.base * factor;
-        x: root.width / 2 + (idx - root.selected-f) * root.slot - size / 2;
+        // The selected built-in grows into a page while its neighbours
+        // slide aside, keeping their edges visible at the sides.
+        property <length> size: app.builtin != ""
+            ? root.base * factor
+                + (root.page-size - root.base * factor) * root.page-f
+            : root.base * factor;
+        x: root.width / 2
+            + (idx - root.selected-f) * root.slot * (1 + 0.8 * root.page-f)
+            - size / 2;
         y: root.height * 0.44 - size / 2;
         width: size;
         height: size;
@@ -124,25 +137,9 @@ export component Main inherits Window {
         }
     }
 
-    if root.selected-builtin == "clock": Rectangle {
-        width: Math.min(root.width, root.height) * 0.8;
-        height: self.width;
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
-        border-radius: self.width * 0.1;
-        background: #232330;
-        clip: true;
-        ClockTile {
-            h1: root.clock-h1;
-            h2: root.clock-h2;
-            m1: root.clock-m1;
-            m2: root.clock-m2;
-        }
-    }
-
     Text {
         text: root.apps.length > 0 ? root.apps[root.selected].name : "";
-        visible: root.selected-builtin == "";
+        opacity: 1 - root.page-f;
         x: 0;
         width: 100%;
         y: root.height * 0.78;
