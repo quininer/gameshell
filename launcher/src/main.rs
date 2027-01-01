@@ -206,7 +206,8 @@ impl StatusMonitor {
         }
         let ui_weak = self.ui.clone();
         follow_lines(
-            &["iw", "event"],
+            // iw block-buffers stdout when it is a pipe.
+            &["stdbuf", "-oL", "iw", "event"],
             self.wifi_pid.clone(),
             self.wifi_running.clone(),
             move |line| {
@@ -245,6 +246,13 @@ impl StatusMonitor {
             self.volume_running.clone(),
             move |line| {
                 let Some(event) = trace.feed(line) else { return };
+                if sink.load(Ordering::SeqCst) == 0 && trace.node != 0 {
+                    // The default sink was unresolved at start; retry now so
+                    // the first events are not dropped until the 60s tick.
+                    if let Some(id) = read_default_sink() {
+                        sink.store(id, Ordering::SeqCst);
+                    }
+                }
                 if trace.node == 0 || trace.node != sink.load(Ordering::SeqCst) {
                     return;
                 }
