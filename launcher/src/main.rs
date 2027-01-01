@@ -9,8 +9,10 @@ use freedesktop_desktop_entry::DesktopEntry;
 use history::History;
 use slint::{Model, ModelRc, SharedString};
 use std::cell::RefCell;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Stdio;
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -100,6 +102,8 @@ fn main() {
     ui.show().expect("show window");
     load_window(&ui, &session.borrow());
     start_clock(&ui);
+    start_status(&ui);
+    start_wifi(&ui);
     slint::run_event_loop().expect("event loop");
 }
 
@@ -137,6 +141,103 @@ fn update_clock(ui: &Main) {
     ui.set_clock_h2(digit(hour % 10));
     ui.set_clock_m1(digit(minute / 10));
     ui.set_clock_m2(digit(minute % 10));
+}
+
+/// Keep the bottom-right battery status up to date.
+fn start_status(ui: &Main) {
+    update_battery(ui);
+    let ui_weak = ui.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, Duration::from_secs(60), move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            update_battery(&ui);
+        }
+    });
+}
+
+/// The battery charge and charging state from `upower -b`; None when the
+/// command is missing or reports nothing usable.
+fn read_battery() -> Option<(u32, bool)> {
+    let out = Command::new("upower").arg("-b").output().ok()?;
+    let mut percent = None;
+    let mut charging = false;
+    for line in str::from_utf8(&out.stdout).ok()?.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("percentage:") {
+            percent = rest.trim().trim_end_matches('%').parse().ok();
+        }
+        if let Some(rest) = line.strip_prefix("state:") {
+            charging = matches!(rest.trim(), "charging" | "fully-charged");
+        }
+    }
+    Some((percent?, charging))
+}
+
+fn update_battery(ui: &Main) {
+    let Some((percent, charging)) = read_battery() else { return };
+    ui.set_battery_fill(percent as f32 / 100.0);
+    ui.set_battery_charging(charging);
+}
+
+/// Follow `iw event` so the wifi bars react immediately; the link is
+/// re-queried on connect, disconnect and scan events.
+fn start_wifi(ui: &Main) {
+    if let Some(bars) = query_bars() {
+        ui.set_wifi_bars(bars);
+    }
+    let ui_weak = ui.as_weak();
+    thread::spawn(move || {
+        let Ok(mut child) = Command::new("iw")
+            .arg("event")
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else { return };
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let line = line.trim();
+            let relevant = line.ends_with("connected")
+                || line.ends_with("disconnected")
+                || line.ends_with("New scan results available");
+            if !relevant {
+                continue;
+            }
+            let bars = query_bars();
+            let weak = ui_weak.clone();
+            slint::invoke_from_event_loop(move || {
+                if let (Some(ui), Some(bars)) = (weak.upgrade(), bars) {
+                    ui.set_wifi_bars(bars);
+                }
+            })
+            .ok();
+        }
+    });
+}
+
+/// The filled wifi bars: 0..4 by signal strength, 0 while disconnected.
+fn query_bars() -> Option<i32> {
+    let dev = Command::new("iw").arg("dev").output().ok()?;
+    let iface = str::from_utf8(&dev.stdout)
+        .ok()?
+        .lines()
+        .find_map(|line| line.split_whitespace().nth(1))?;
+    let out = Command::new("iw").args(["dev", iface, "link"]).output().ok()?;
+    let text = str::from_utf8(&out.stdout).ok()?;
+    if text.contains("Not connected") {
+        return Some(0);
+    }
+    let signal: i32 = text.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("signal:")
+            .and_then(|rest| rest.trim().trim_end_matches("dBm").trim().parse().ok())
+    })?;
+    Some(match signal {
+        s if s >= -55 => 4,
+        s if s >= -70 => 3,
+        s if s >= -85 => 2,
+        _ => 0,
+    })
 }
 
 /// Connect the UI callbacks to the session; the selection lives here because
@@ -336,6 +437,9 @@ mod tests {
         wire(&ui, &session);
         ui.show().expect("show");
         update_clock(&ui);
+        ui.set_battery_fill(0.42);
+        ui.set_battery_charging(true);
+        ui.set_wifi_bars(3);
         ui.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         load_window_sync(&ui, &session.borrow(), 0);
