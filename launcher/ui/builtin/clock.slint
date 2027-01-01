@@ -21,13 +21,16 @@ export component ClockTile inherits Rectangle {
     in property <string> m2;
     width: 100%;
     height: 100%;
-    VerticalLayout {
-        alignment: center;
+    GridLayout {
         padding: root.width * 0.08;
         spacing: root.width * 0.04;
-        DigitBlock { digit: root.h1; font: root.width * 0.12; height: root.width * 0.16; }
-        DigitBlock { digit: root.h2; font: root.width * 0.12; height: root.width * 0.16; }
-        DigitBlock { digit: root.m1; font: root.width * 0.12; height: root.width * 0.16; }
-        DigitBlock { digit: root.m2; font: root.width * 0.12; height: root.width * 0.16; }
+        Row {
+            DigitBlock { digit: root.h1; font: root.width * 0.3; }
+            DigitBlock { digit: root.h2; font: root.width * 0.3; }
+        }
+        Row {
+            DigitBlock { digit: root.m1; font: root.width * 0.3; }
+            DigitBlock { digit: root.m2; font: root.width * 0.3; }
+        }
     }
 }

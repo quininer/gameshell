@@ -10,6 +10,7 @@ use history::History;
 use slint::{Model, ModelRc, SharedString};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::process::Command;
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -102,23 +103,36 @@ fn main() {
     slint::run_event_loop().expect("event loop");
 }
 
-/// Keep the digits of the built-in clock up to date.
+/// Keep the digits of the built-in clock up to date, once per minute on the
+/// minute boundary.
 fn start_clock(ui: &Main) {
     update_clock(ui);
-    let ui_weak = ui.as_weak();
-    let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+    schedule_next_minute(ui.as_weak());
+}
+
+fn schedule_next_minute(ui_weak: slint::Weak<Main>) {
+    let second = read_clock().map_or(0, |(_, _, second)| second);
+    slint::Timer::single_shot(Duration::from_secs(60 - u64::from(second)), move || {
         if let Some(ui) = ui_weak.upgrade() {
             update_clock(&ui);
         }
+        schedule_next_minute(ui_weak);
     });
 }
 
+fn read_clock() -> Option<(u32, u32, u32)> {
+    let out = Command::new("date").arg("+%H %M %S").output().ok()?;
+    let mut fields = str::from_utf8(&out.stdout).ok()?.trim().split(' ');
+    Some((
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    ))
+}
+
 fn update_clock(ui: &Main) {
-    let now = jiff::ZonedDateTime::now();
+    let Some((hour, minute, _)) = read_clock() else { return };
     let digit = |value: u32| char::from_digit(value, 10).unwrap().to_string().into();
-    let hour = now.hour() as u32;
-    let minute = now.minute() as u32;
     ui.set_clock_h1(digit(hour / 10));
     ui.set_clock_h2(digit(hour % 10));
     ui.set_clock_m1(digit(minute / 10));
