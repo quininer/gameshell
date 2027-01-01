@@ -8,6 +8,9 @@ component DigitBlock inherits Rectangle {
         height: 100%;
         horizontal-alignment: center;
         vertical-alignment: center;
+        // Slint centres the line box, whose descent leaves the digit ink
+        // low; lift it so the ink sits optically centred in the quadrant.
+        y: -parent.font * 0.09;
         color: #ffffff;
         font-weight: 700;
         font-size: parent.font;
