@@ -27,7 +27,7 @@ pub mod key {
     pub const RIGHT: u16 = 106;
     pub const R2: u16 = 107; // KEY_END        (BTN_TR2)
     pub const DOWN: u16 = 108;
-    pub const Y: u16 = 57; // KEY_SPACE      (BTN_NORTH)
+    pub const Y: u16 = 15; // KEY_TAB        (BTN_NORTH)
 }
 
 #[derive(Debug, PartialEq)]
