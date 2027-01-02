@@ -490,8 +490,8 @@ fn demo_script() -> Vec<(u16, i32)> {
     tap(&mut script, key::B); // 'b'
     tap(&mut script, key::LEFT); // the run with pages
     tap(&mut script, key::R1); // page two of it
-    tap(&mut script, key::B); // 'h'
-    tap(&mut script, key::A); // 'i'
+    tap(&mut script, key::B); // 'k'
+    tap(&mut script, key::A); // 'l'
     tap(&mut script, key::SELECT); // digits mode
     tap(&mut script, key::DOWN); // bottom row: space 0 tab
     tap(&mut script, key::Y); // ' '
@@ -543,7 +543,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(typed, "abhi 80");
+        assert_eq!(typed, "abkl 80");
     }
 }
 
@@ -556,7 +556,7 @@ fn dump_frame(path: &str, atlas: &font::Atlas) {
         ime.key(code, 0);
     };
     ime.key(key::TOGGLE, 1); // switch the IME on
-    tap(&mut ime, key::LEFT); // run 1, page [d e f], cursor on 'e'
+    tap(&mut ime, key::LEFT); // run 1, page [g h i], cursor on 'h'
     let (width, height) = draw::geometry(atlas);
     let mut pixels = vec![0u32; (width * height) as usize];
     draw::render(&ime.view(), atlas, &mut pixels);

@@ -40,6 +40,10 @@ pub fn modes() -> [ModeDef; 3] {
     ]
 }
 
+/// The up direction holds two pages: the first view is one full page and
+/// the next three letters are one press away.
+const FIRST_PAGES: usize = 2;
+
 fn letter_runs() -> Vec<Vec<char>> {
     let freq: Vec<f64> = ('a'..='z')
         .map(|letter| {
@@ -50,7 +54,8 @@ fn letter_runs() -> Vec<Vec<char>> {
                 .unwrap_or(0.0)
         })
         .collect();
-    let (c1, c2, c3) = balance_cuts(&freq);
+    let c1 = FIRST_PAGES * PAGE;
+    let (c2, c3) = balance_rest_cuts(&freq, c1);
     let letters: Vec<char> = ('a'..='z').collect();
     vec![
         letters[..c1].to_vec(),
@@ -60,29 +65,27 @@ fn letter_runs() -> Vec<Vec<char>> {
     ]
 }
 
-/// Three cut points splitting `w` into four runs, minimising first the
-/// number of half-filled pages, then the expected paging depth of the
-/// frequencies.
-fn balance_cuts(w: &[f64]) -> (usize, usize, usize) {
-    let mut best: Option<(usize, f64, usize, usize, usize)> = None;
-    for c1 in 1..w.len() - 1 {
-        for c2 in c1 + 1..w.len() - 1 {
-            for c3 in c2 + 1..w.len() {
-                let (waste, depth) = score(w, c1, c2, c3);
-                let better = match best {
-                    Some((best_waste, best_depth, ..)) => {
-                        waste < best_waste || (waste == best_waste && depth < best_depth)
-                    }
-                    None => true,
-                };
-                if better {
-                    best = Some((waste, depth, c1, c2, c3));
+/// Two cuts splitting the rest of the alphabet into three runs, minimising
+/// first the number of half-filled pages, then the expected paging depth
+/// of the frequencies.
+fn balance_rest_cuts(w: &[f64], c1: usize) -> (usize, usize) {
+    let mut best: Option<(usize, f64, usize, usize)> = None;
+    for c2 in c1 + 1..w.len() - 1 {
+        for c3 in c2 + 1..w.len() {
+            let (waste, depth) = score(w, c1, c2, c3);
+            let better = match best {
+                Some((best_waste, best_depth, ..)) => {
+                    waste < best_waste || (waste == best_waste && depth < best_depth)
                 }
+                None => true,
+            };
+            if better {
+                best = Some((waste, depth, c2, c3));
             }
         }
     }
     let best = best.unwrap();
-    (best.2, best.3, best.4)
+    (best.2, best.3)
 }
 
 /// Half-filled pages plus the frequency-weighted page depth of the runs.
@@ -139,7 +142,7 @@ mod tests {
     fn letters_leave_a_single_cold_tail_page() {
         let runs = letter_runs();
         let runs: Vec<String> = runs.iter().map(|run| run.iter().collect()).collect();
-        assert_eq!(runs, ["abc", "defghijk", "lmnopq", "rstuvwxyz"]);
+        assert_eq!(runs, ["abcdef", "ghijkl", "mnopq", "rstuvwxyz"]);
         assert_eq!(
             runs.iter().filter(|run| run.len() % PAGE != 0).count(),
             1

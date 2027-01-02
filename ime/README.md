@@ -29,8 +29,10 @@ wakeups.
 
 Letters form four contiguous runs, one per D-pad direction, cut points
 balanced against arch-wiki letter frequencies; pages hold three
-characters. Digits follow the phone keypad and the bottom row carries
-space, 0 and tab. `scripts/gen_freq.py` regenerates `src/freq.rs`.
+characters. The up run holds two pages so the first view and the next
+three letters stay one press apart. Digits follow the phone keypad and
+the bottom row carries space, 0 and tab. `scripts/gen_freq.py`
+regenerates `src/freq.rs`.
 
 ## Build & run
 

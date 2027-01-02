@@ -294,7 +294,7 @@ mod tests {
     fn l1_then_r1_closes_the_input_state() {
         let mut ime = Ime::new();
         on(&mut ime);
-        assert_eq!(ime.key(key::L1, 1), vec![]);
+        assert_eq!(ime.key(key::L1, 1), vec![Action::Redraw]); // the second page
         assert_eq!(ime.key(key::R1, 1), vec![Action::Ungrab, Action::Hide]);
         assert!(!ime.processing());
     }
@@ -303,7 +303,7 @@ mod tests {
     fn r1_then_l1_closes_the_input_state() {
         let mut ime = Ime::new();
         on(&mut ime);
-        assert_eq!(ime.key(key::R1, 1), vec![]);
+        assert_eq!(ime.key(key::R1, 1), vec![Action::Redraw]); // the second page
         assert_eq!(ime.key(key::L1, 1), vec![Action::Ungrab, Action::Hide]);
         assert!(!ime.processing());
     }
@@ -320,21 +320,20 @@ mod tests {
     fn pick_shows_the_first_page() {
         let mut ime = Ime::new();
         on(&mut ime);
-        assert_eq!(press(&mut ime, key::UP), vec![Action::Redraw]);
         let page = ime.view().page.unwrap();
         assert_eq!(page.chars, &['a', 'b', 'c'][..]);
-        assert_eq!((page.no, page.total), (1, 1));
+        assert_eq!((page.no, page.total), (1, 2));
     }
 
     #[test]
     fn l1_and_r1_turn_the_pages() {
         let mut ime = Ime::new();
         on(&mut ime);
-        // Run 0 is a single page; run 1 ("defghijk") has three.
+        // Run 1 ("ghijkl") has two pages.
         press(&mut ime, key::LEFT);
         press(&mut ime, key::R1);
         let page = ime.view().page.unwrap();
-        assert_eq!(page.chars, &['g', 'h', 'i'][..]);
+        assert_eq!(page.chars, &['j', 'k', 'l'][..]);
         assert_eq!(page.no, 2);
         press(&mut ime, key::L1);
         assert_eq!(ime.view().page.unwrap().no, 1);
@@ -343,23 +342,23 @@ mod tests {
             press(&mut ime, key::R1);
         }
         assert_eq!(ime.view().page.unwrap().chars, &['g', 'h', 'i'][..]);
-        for _ in 0..10 {
-            press(&mut ime, key::L1);
+        for _ in 0..11 {
+            press(&mut ime, key::R1);
         }
-        assert_eq!(ime.view().page.unwrap().chars, &['d', 'e', 'f'][..]);
+        assert_eq!(ime.view().page.unwrap().chars, &['j', 'k', 'l'][..]);
     }
 
     #[test]
     fn pressing_a_direction_again_cycles_its_pages() {
         let mut ime = Ime::new();
         on(&mut ime);
-        press(&mut ime, key::LEFT); // run 1, first page
-        press(&mut ime, key::LEFT);
+        press(&mut ime, key::DOWN); // run 3, first page
+        press(&mut ime, key::DOWN);
         assert_eq!(ime.view().page.unwrap().no, 2);
-        press(&mut ime, key::LEFT);
+        press(&mut ime, key::DOWN);
         assert_eq!(ime.view().page.unwrap().no, 3);
         // Circular: one press past the last page returns to the first.
-        press(&mut ime, key::LEFT);
+        press(&mut ime, key::DOWN);
         assert_eq!(ime.view().page.unwrap().no, 1);
     }
 
@@ -371,20 +370,20 @@ mod tests {
         press(&mut ime, key::B); // b
         press(&mut ime, key::A); // c
         assert_eq!(ime.buffer, &['a', 'b', 'c'][..]);
-        // The run stays open; the next page is one R2 away.
+        // The run stays open; the next page is one R1 away.
         press(&mut ime, key::LEFT);
         press(&mut ime, key::R1);
-        press(&mut ime, key::B); // h of [g h i]
-        assert_eq!(ime.buffer, &['a', 'b', 'c', 'h'][..]);
+        press(&mut ime, key::B); // k of [j k l]
+        assert_eq!(ime.buffer, &['a', 'b', 'c', 'k'][..]);
     }
 
     #[test]
     fn l1_held_types_uppercase() {
         let mut ime = Ime::new();
         on(&mut ime);
-        ime.key(key::L1, 1);
+        ime.key(key::L1, 1); // turns to the second page and holds shift
         press(&mut ime, key::Y);
-        assert_eq!(ime.buffer, &['A'][..]);
+        assert_eq!(ime.buffer, &['D'][..]);
     }
 
     #[test]
