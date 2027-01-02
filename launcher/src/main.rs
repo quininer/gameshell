@@ -3,11 +3,15 @@ mod history;
 mod icon;
 mod launch;
 
+/// Minimum time the launch wobble stays visible even if the app grabs focus
+/// immediately, so fast-starting apps still show it.
+const SHAKE_MIN: Duration = Duration::from_millis(500);
+
 slint::include_modules!();
 
 use history::History;
 use slint::{Model, ModelRc, SharedString};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::Command;
@@ -220,6 +224,8 @@ struct StatusMonitor {
     volume_pid: Arc<AtomicU32>,
     volume_running: Arc<AtomicBool>,
     shake: Rc<RefCell<slint::Timer>>,
+    shake_stop: Rc<Cell<bool>>,
+    shake_at: Rc<RefCell<Option<Instant>>>,
     wifi_pid: Arc<AtomicU32>,
     wifi_running: Arc<AtomicBool>,
 }
@@ -233,6 +239,8 @@ impl StatusMonitor {
             volume_pid: Arc::new(AtomicU32::new(0)),
             volume_running: Arc::new(AtomicBool::new(false)),
             shake: Rc::new(RefCell::new(slint::Timer::default())),
+            shake_stop: Rc::new(Cell::new(false)),
+            shake_at: Rc::new(RefCell::new(None)),
             wifi_pid: Arc::new(AtomicU32::new(0)),
             wifi_running: Arc::new(AtomicBool::new(false)),
         }
@@ -269,26 +277,65 @@ impl StatusMonitor {
         self.start();
     }
 
-    /// Wobble the selected tile while the launched app takes focus.
+    /// Wobble the selected tile while the launched app takes focus. A fast
+    /// focus grab must not cut the wobble off before it is visible, so a stop
+    /// request only takes effect after at least SHAKE_MIN.
     fn start_shake(&self) {
         if self.ui.upgrade().is_none() {
             return;
         }
         let weak = self.ui.clone();
-        self.shake.borrow_mut().start(
+        let timer = self.shake.clone();
+        let stopper = self.shake.clone();
+        let stop = self.shake_stop.clone();
+        let at = self.shake_at.clone();
+        *at.borrow_mut() = Some(Instant::now());
+        stop.set(false);
+        if let Some(ui) = weak.upgrade() {
+            ui.set_shake(true);
+        }
+        timer.borrow_mut().start(
             slint::TimerMode::Repeated,
             Duration::from_millis(120),
             move || {
-                let Some(ui) = weak.upgrade() else { return };
-                ui.set_shake(!ui.get_shake());
+                let Some(ui) = weak.upgrade() else {
+                    stopper.borrow_mut().stop();
+                    return;
+                };
+                if !stop.get() {
+                    ui.set_shake(!ui.get_shake());
+                    return;
+                }
+                let done = at
+                    .borrow()
+                    .map(|t| t.elapsed() >= SHAKE_MIN)
+                    .unwrap_or(true);
+                if done {
+                    stopper.borrow_mut().stop();
+                    at.borrow_mut().take();
+                    ui.set_shake(false);
+                    ui.set_launching(false);
+                }
             },
         );
     }
 
-    fn stop_shake(&self) {
+    /// Stop the wobble, but let a just-started one run out its minimum.
+    fn request_stop_shake(&self) {
+        if self.shake_at.borrow().is_none() {
+            self.cancel_shake();
+            return;
+        }
+        self.shake_stop.set(true);
+    }
+
+    fn cancel_shake(&self) {
         self.shake.borrow_mut().stop();
+        self.shake_stop.set(false);
+        self.shake_at.borrow_mut().take();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_shake(false);
+            ui.set_launching(false);
         }
     }
 
@@ -571,6 +618,7 @@ fn wire(
     {
         let (session, ui_weak, monitor) = (session.clone(), ui_weak.clone(), monitor.clone());
         ui.on_window_gained(move || {
+            monitor.borrow().cancel_shake();
             monitor.borrow().resume();
             let Some(ui) = ui_weak.upgrade() else { return };
             load_window(&ui, &session.borrow());
@@ -617,9 +665,8 @@ fn wire(
         let (ui_weak, monitor) = (ui_weak.clone(), monitor.clone());
         ui.on_window_lost(move || {
             monitor.borrow().pause();
-            monitor.borrow().stop_shake();
+            monitor.borrow().request_stop_shake();
             let Some(ui) = ui_weak.upgrade() else { return };
-            ui.set_launching(false);
             free_icons(&ui);
         });
     }
