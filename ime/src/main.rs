@@ -43,11 +43,15 @@ use ime::{key, Action, Ime, Inject};
 
 fn main() {
     let mut demo = false;
+    let mut demo_delay = 0.0;
+    let mut demo_assume_on = false;
     let mut dump = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
+            "--demo-delay" => demo_delay = args.next().expect("--demo-delay needs a value").parse().expect("--demo-delay needs a number"),
+            "--demo-assume-on" => demo_assume_on = true,
             "--dump" => dump = Some(args.next().expect("--dump needs a value")),
             other => panic!("gameshell-ime: unknown argument '{other}'"),
         }
@@ -93,16 +97,14 @@ fn main() {
         overlay,
         text_rect: None,
         done_serial: 0,
-        demo: Demo::new(),
+        demo: Demo::new(demo_assume_on),
         echo: demo,
         keys_logged: 0,
         atlas,
-        dirty: false,
-        frame_pending: false,
         exiting: false,
     };
 
-    let mut next_tick = Instant::now();
+    let mut next_tick = Instant::now() + Duration::from_secs_f64(demo_delay);
     loop {
         if demo {
             // The demo script drives the pace; pump Wayland alongside it.
@@ -157,8 +159,6 @@ struct App {
     echo: bool,
     keys_logged: u32,
     atlas: font::Atlas,
-    dirty: bool,
-    frame_pending: bool,
     exiting: bool,
 }
 
@@ -177,8 +177,9 @@ impl App {
                 }
                 Action::Grab => {}
                 // The compositor shows and places the popup surface while the
-                // input method is active; nothing to create here.
-                Action::Show | Action::Hide => self.request_draw(qh),
+                // input method is active; the box itself is painted now, since
+                // the surface only composes (and thus maps) once it commits.
+                Action::Show | Action::Hide => self.paint(),
                 Action::Inject(Inject::Char(ch)) => {
                     if self.echo {
                         eprint!("{ch}");
@@ -200,26 +201,12 @@ impl App {
                     self.im.commit_string(" ".to_string());
                     self.im.commit(self.done_serial);
                 }
-                Action::Redraw => self.request_draw(qh),
+                Action::Redraw => self.paint(),
             }
         }
     }
 
-    fn request_draw(&mut self, qh: &QueueHandle<App>) {
-        self.dirty = true;
-        if self.frame_pending {
-            return;
-        }
-        self.frame_pending = true;
-        self.overlay.frame(qh, self.overlay.clone());
-    }
-
     fn paint(&mut self) {
-        self.frame_pending = false;
-        if !self.dirty {
-            return;
-        }
-        self.dirty = false;
         let (width, height) = draw::geometry(&self.atlas);
         let stride = (width * 4) as i32;
         let Ok((buffer, canvas)) =
@@ -454,9 +441,9 @@ struct Demo {
 }
 
 impl Demo {
-    fn new() -> Self {
+    fn new(assume_on: bool) -> Self {
         Demo {
-            script: demo_script(),
+            script: demo_script(assume_on),
             index: 0,
         }
     }
@@ -468,7 +455,10 @@ impl Demo {
     }
 }
 
-fn demo_script() -> Vec<(u16, i32)> {
+/// The scripted key sequence. With `assume_on` the leading and trailing
+/// toggles are left out, for runs where the compositor already activated
+/// the IME (a focused text input enables it).
+fn demo_script(assume_on: bool) -> Vec<(u16, i32)> {
     fn tap(script: &mut Vec<(u16, i32)>, code: u16) {
         script.push((code, 1));
         script.push((code, 0));
@@ -481,7 +471,9 @@ fn demo_script() -> Vec<(u16, i32)> {
         script.push((key::L1, 0));
     }
     let mut script = Vec::new();
-    combo(&mut script); // switch the IME on
+    if !assume_on {
+        combo(&mut script); // switch the IME on
+    }
     tap(&mut script, key::UP);
     tap(&mut script, key::L2);
     tap(&mut script, key::A); // 'a'
@@ -503,7 +495,9 @@ fn demo_script() -> Vec<(u16, i32)> {
     tap(&mut script, key::A); // '0' in digits mode
     tap(&mut script, key::UP);
     tap(&mut script, key::B); // select, then cancel
-    combo(&mut script); // switch the IME off
+    if !assume_on {
+        combo(&mut script); // switch the IME off
+    }
     for _ in 0..6 {
         script.push((0, 0)); // pause before looping
     }
@@ -527,7 +521,7 @@ mod tests {
     fn the_demo_script_types_text() {
         let mut ime = Ime::new();
         let mut typed = String::new();
-        for (code, value) in demo_script() {
+        for (code, value) in demo_script(false) {
             for action in ime.key(code, value) {
                 match action {
                     Action::Inject(Inject::Char(ch)) => typed.push(ch),
