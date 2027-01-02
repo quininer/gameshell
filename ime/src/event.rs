@@ -1,4 +1,4 @@
-//! Safe wrappers for the two fds the IME waits on: the activation channel
+//! Safe wrappers for the two fds the IME waits on: the control channel
 //! and the wayland socket, through one poll.
 
 use std::os::fd::RawFd;
@@ -11,9 +11,9 @@ pub struct Ready {
     pub control: bool,
 }
 
-/// A poll over the wayland socket and the activation channel: the only
-/// wait the IME performs, so neither source needs a thread or a
-/// periodic wakeup.
+/// A poll over the wayland socket and the control channel: the only wait
+/// the IME performs, so neither source needs a thread or a periodic
+/// wakeup.
 pub struct Wait {
     fds: [libc::pollfd; 2],
 }

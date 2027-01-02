@@ -7,18 +7,19 @@ into plain keys.
 It holds no grab until the input state opens, so the application always
 receives the keys directly. L1+R1 — rg35xxsp-keymap sees it, reading the
 joypad without grabbing — runs `gameshell-ime active`, which connects to
-the IME's unix socket under XDG_RUNTIME_DIR: the IME takes the keyboard
-over (grab), shows the box and processes input until L1+R1 again or
-START hands it back. The event loop is one poll over the wayland socket
-and the IME's listening socket; there are no periodic wakeups.
+the IME's unix socket under XDG_RUNTIME_DIR and toggles the input state:
+the IME takes the keyboard over (grab) and shows the box, and the same
+gesture or START hands it back. The event loop is one poll over the
+wayland socket and the IME's listening socket; there are no periodic
+wakeups.
 
 ## Keys
 
 | key                 | action                                        |
 | ------------------- | --------------------------------------------- |
-| L1+R1 (Ctrl+Shift)  | open (forwarder) / close while processing    |
+| L1+R1 (Ctrl+Shift)  | switch the input state (open and close)      |
 | D-pad               | pick a character run; press again to cycle its pages |
-| L2 / R2             | turn the pages of the selected run            |
+| L1 / R1 (single)    | turn the pages of the selected run, wrapping |
 | Y / B / A           | commit the 1st / 2nd / 3rd character of the page (L1: uppercase) |
 | X                   | backspace; forwards to the app when the IME has nothing of its own |
 | SELECT              | cycle abc / 123 / symbols (space and tab: digits' bottom row) |

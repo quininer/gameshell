@@ -18,11 +18,9 @@ pub mod key {
     pub const START: u16 = 60; // KEY_F2         (BTN_START)
     /// Synthetic code: the on/off toggle, as the demo script plays it.
     pub const TOGGLE: u16 = 0xffff;
-    pub const L2: u16 = 102; // KEY_HOME       (BTN_TL2)
     pub const UP: u16 = 103;
     pub const LEFT: u16 = 105;
     pub const RIGHT: u16 = 106;
-    pub const R2: u16 = 107; // KEY_END        (BTN_TR2)
     pub const DOWN: u16 = 108;
     pub const Y: u16 = 15; // KEY_TAB        (BTN_NORTH)
 }
@@ -122,27 +120,26 @@ impl Ime {
         if value == 1 {
             if code == key::L1 {
                 self.l1_held = true;
+                // L1+R1 together is the off gesture.
+                if self.r1_held {
+                    self.close(&mut out);
+                } else {
+                    self.page_flip(-1, &mut out);
+                }
             }
             if code == key::R1 {
                 self.r1_held = true;
-            }
-            // L1+R1 together is the off gesture: whichever arrives second
-            // while the other is held closes the input state.
-            let other_held = match code {
-                key::L1 => self.r1_held,
-                key::R1 => self.l1_held,
-                _ => false,
-            };
-            if other_held {
-                self.close(&mut out);
+                if self.l1_held {
+                    self.close(&mut out);
+                } else {
+                    self.page_flip(1, &mut out);
+                }
             }
             match code {
                 key::UP => self.pick(0, &mut out),
-                key::DOWN => self.pick(1, &mut out),
-                key::LEFT => self.pick(2, &mut out),
-                key::RIGHT => self.pick(3, &mut out),
-                key::L2 => self.page_flip(-1, &mut out),
-                key::R2 => self.page_flip(1, &mut out),
+                key::LEFT => self.pick(1, &mut out),
+                key::RIGHT => self.pick(2, &mut out),
+                key::DOWN => self.pick(3, &mut out),
                 key::Y => self.commit_at(0, &mut out),
                 key::B => self.commit_at(1, &mut out),
                 key::A => self.commit_at(2, &mut out),
@@ -199,16 +196,6 @@ impl Ime {
         out
     }
 
-    /// Activate from idle. The activation signal only arrives while the
-    /// keyboard is not grabbed, so this is always an activation.
-    pub fn activate(&mut self) -> Vec<Action> {
-        let mut out = Vec::new();
-        if self.state == State::Idle {
-            self.start_processing(&mut out);
-        }
-        out
-    }
-
     fn pick(&mut self, dir: usize, out: &mut Vec<Action>) {
         let run = &self.modes[self.mode].runs[dir];
         // Pressing the same direction again cycles its pages.
@@ -222,13 +209,15 @@ impl Ime {
         out.push(Action::Redraw);
     }
 
-    /// L2 / R2 turn the pages of the selected run.
+    /// L1 / R1 turn the pages of the selected run, wrapping around.
     fn page_flip(&mut self, delta: isize, out: &mut Vec<Action>) {
         let Some(dir) = self.run else { return };
-        let len = self.modes[self.mode].runs[dir].len() as isize;
-        let next = (self.cursor as isize + delta * crate::layout::PAGE as isize).clamp(0, len - 1);
-        if next as usize != self.cursor {
-            self.cursor = next as usize;
+        let run = &self.modes[self.mode].runs[dir];
+        let pages = crate::layout::page_count(run) as isize;
+        let page = (crate::layout::page_of(self.cursor) as isize + delta).rem_euclid(pages);
+        let next = page as usize * crate::layout::PAGE + self.cursor % crate::layout::PAGE;
+        if next != self.cursor {
+            self.cursor = next;
             out.push(Action::Redraw);
         }
     }
@@ -338,24 +327,24 @@ mod tests {
     }
 
     #[test]
-    fn l2_and_r2_turn_the_pages() {
+    fn l1_and_r1_turn_the_pages() {
         let mut ime = Ime::new();
         on(&mut ime);
         // Run 0 is a single page; run 1 ("defghijk") has three.
-        press(&mut ime, key::DOWN);
-        press(&mut ime, key::R2);
+        press(&mut ime, key::LEFT);
+        press(&mut ime, key::R1);
         let page = ime.view().page.unwrap();
         assert_eq!(page.chars, &['g', 'h', 'i'][..]);
         assert_eq!(page.no, 2);
-        press(&mut ime, key::L2);
+        press(&mut ime, key::L1);
         assert_eq!(ime.view().page.unwrap().no, 1);
-        // Clamped at both ends.
+        // Wraps around at both ends.
         for _ in 0..10 {
-            press(&mut ime, key::R2);
+            press(&mut ime, key::R1);
         }
-        assert_eq!(ime.view().page.unwrap().chars, &['j', 'k'][..]);
+        assert_eq!(ime.view().page.unwrap().chars, &['g', 'h', 'i'][..]);
         for _ in 0..10 {
-            press(&mut ime, key::L2);
+            press(&mut ime, key::L1);
         }
         assert_eq!(ime.view().page.unwrap().chars, &['d', 'e', 'f'][..]);
     }
@@ -364,13 +353,13 @@ mod tests {
     fn pressing_a_direction_again_cycles_its_pages() {
         let mut ime = Ime::new();
         on(&mut ime);
-        press(&mut ime, key::DOWN); // run 1, first page
-        press(&mut ime, key::DOWN);
+        press(&mut ime, key::LEFT); // run 1, first page
+        press(&mut ime, key::LEFT);
         assert_eq!(ime.view().page.unwrap().no, 2);
-        press(&mut ime, key::DOWN);
+        press(&mut ime, key::LEFT);
         assert_eq!(ime.view().page.unwrap().no, 3);
         // Circular: one press past the last page returns to the first.
-        press(&mut ime, key::DOWN);
+        press(&mut ime, key::LEFT);
         assert_eq!(ime.view().page.unwrap().no, 1);
     }
 
@@ -383,8 +372,8 @@ mod tests {
         press(&mut ime, key::A); // c
         assert_eq!(ime.buffer, &['a', 'b', 'c'][..]);
         // The run stays open; the next page is one R2 away.
-        press(&mut ime, key::DOWN);
-        press(&mut ime, key::R2);
+        press(&mut ime, key::LEFT);
+        press(&mut ime, key::R1);
         press(&mut ime, key::B); // h of [g h i]
         assert_eq!(ime.buffer, &['a', 'b', 'c', 'h'][..]);
     }
@@ -417,7 +406,7 @@ mod tests {
         let mut ime = Ime::new();
         on(&mut ime);
         press(&mut ime, key::SELECT); // 123
-        press(&mut ime, key::RIGHT);
+        press(&mut ime, key::DOWN);
         let page = ime.view().page.unwrap();
         assert_eq!(page.chars, &[' ', '0', '\t'][..]);
         press(&mut ime, key::Y);
@@ -432,7 +421,7 @@ mod tests {
         assert_eq!(ime.view().mode, "abc");
         press(&mut ime, key::SELECT);
         assert_eq!(ime.view().mode, "123");
-        press(&mut ime, key::LEFT);
+        press(&mut ime, key::RIGHT);
         assert_eq!(ime.view().page.unwrap().chars, &['7', '8', '9'][..]);
         press(&mut ime, key::SELECT);
         assert_eq!(ime.view().mode, "symb");

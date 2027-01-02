@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::mpsc;
 use std::thread;
 
 const MAX_ENTRIES: usize = 100;
@@ -39,18 +40,9 @@ impl History {
         self.0.retain(|used| used != id);
         self.0.insert(0, id.to_owned());
         self.0.truncate(MAX_ENTRIES);
-        let Some(path) = path() else {
-            return;
-        };
-        let ids = self.0.clone();
-        let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let mut text = ids.join("\n");
-            text.push('\n');
-            let _ = fs::write(path, text);
-        });
+        // One worker writes every order in turn; a thread per record could
+        // land an older order after a newer one.
+        let _ = writer().send(self.0.clone());
     }
 
     /// The position of `id` in the usage order; never used apps sort last.
@@ -60,4 +52,28 @@ impl History {
             .position(|used| used == id)
             .unwrap_or(usize::MAX)
     }
+}
+
+static WRITER: OnceLock<mpsc::SyncSender<Vec<String>>> = OnceLock::new();
+
+fn writer() -> &'static mpsc::SyncSender<Vec<String>> {
+    WRITER.get_or_init(|| {
+        let (tx, rx): (mpsc::SyncSender<Vec<String>>, mpsc::Receiver<Vec<String>>) =
+            mpsc::sync_channel(4);
+        thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                for ids in rx {
+                    let Some(path) = path() else { continue };
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let mut text = ids.join("\n");
+                    text.push('\n');
+                    let _ = fs::write(path, text);
+                }
+            })
+            .expect("spawn the history writer");
+        tx
+    })
 }

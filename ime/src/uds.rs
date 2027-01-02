@@ -1,6 +1,7 @@
-//! The activation channel: a unix socket under XDG_RUNTIME_DIR the IME
+//! The control channel: a unix socket under XDG_RUNTIME_DIR the IME
 //! listens on and `gameshell-ime active` connects to. One byte from a peer
-//! means "activate"; the listening fd joins the IME's single poll.
+//! means "toggle the input state"; the listening fd joins the IME's single
+//! poll.
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -74,7 +75,7 @@ impl Drop for Listener {
 }
 
 /// `gameshell-ime active`: one byte to the first IME socket that answers.
-pub fn activate() -> bool {
+pub fn toggle() -> bool {
     let mut reached = false;
     for path in candidates() {
         match UnixStream::connect(&path) {
@@ -93,12 +94,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activate_reaches_a_listener() {
+    fn toggle_reaches_a_listener() {
         let dir = std::env::temp_dir().join("gameshell-ime-uds-test");
         let _ = std::fs::create_dir_all(&dir);
         std::env::set_var("XDG_RUNTIME_DIR", &dir);
         let listener = Listener::bind();
-        assert!(activate());
+        assert!(toggle());
         assert!(listener.take());
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);

@@ -47,7 +47,7 @@ use ime::{key, Action, Ime, Inject};
 #[derive(argh::FromArgs)]
 #[argh(description = "A nine-key style IME for the RG35XX SP.")]
 struct Args {
-    /// signal the running IME to activate instead of starting one
+    /// toggle the running IME's input state instead of starting one
     #[argh(subcommand)]
     command: Option<Command>,
     /// type a scripted demo instead of real input
@@ -64,7 +64,7 @@ struct Args {
 #[derive(argh::FromArgs)]
 #[argh(subcommand)]
 enum Command {
-    /// signal the running IME to activate instead of starting one
+    /// toggle the running IME's input state instead of starting one
     Active(Active),
 }
 
@@ -160,10 +160,10 @@ fn main() {
         }
         if ready.control {
             while listener.take() {}
-            // The channel only arrives while idle: the keyboard is not
-            // grabbed then, so activation is all it can mean.
-            eprintln!("gameshell-ime: activation");
-            let actions = app.ime.activate();
+            // The channel carries the compositor-side L1+R1 gesture, which
+            // switches the input state in both directions.
+            eprintln!("gameshell-ime: toggle");
+            let actions = app.ime.toggle();
             app.apply(&qh, actions);
         }
         if demo && Instant::now() >= next_tick {
@@ -211,7 +211,11 @@ impl App {
                 Action::Grab => {}
                 Action::Ungrab => {
                     eprintln!("gameshell-ime: off");
-                    self.im_keyboard = None;
+                    // Dropping the proxy sends nothing; the release request
+                    // is what gives the keyboard back.
+                    if let Some(grab) = self.im_keyboard.take() {
+                        grab.release();
+                    }
                 }
                 // The compositor shows and places the popup surface while the
                 // input method is active; the box itself is painted now, since
@@ -484,16 +488,16 @@ fn demo_script() -> Vec<(u16, i32)> {
     script.push((key::TOGGLE, 1)); // open the input state
     tap(&mut script, key::Y); // 'a'
     tap(&mut script, key::B); // 'b'
-    tap(&mut script, key::DOWN); // the run with pages
-    tap(&mut script, key::R2); // page two of it
+    tap(&mut script, key::LEFT); // the run with pages
+    tap(&mut script, key::R1); // page two of it
     tap(&mut script, key::B); // 'h'
     tap(&mut script, key::A); // 'i'
     tap(&mut script, key::SELECT); // digits mode
-    tap(&mut script, key::RIGHT); // bottom row: space 0 tab
+    tap(&mut script, key::DOWN); // bottom row: space 0 tab
     tap(&mut script, key::Y); // ' '
-    tap(&mut script, key::LEFT); // 789
+    tap(&mut script, key::RIGHT); // 789
     tap(&mut script, key::B); // '8'
-    tap(&mut script, key::RIGHT); // bottom row again
+    tap(&mut script, key::DOWN); // bottom row again
     tap(&mut script, key::B); // '0'
     script.push((key::TOGGLE, 1)); // close the input state
     for _ in 0..6 {
@@ -504,7 +508,7 @@ fn demo_script() -> Vec<(u16, i32)> {
 
 /// `gameshell-ime active`: one byte to the first IME socket that answers.
 fn send_active_signal() {
-    if !uds::activate() {
+    if !uds::toggle() {
         eprintln!("gameshell-ime active: no running IME found");
     }
 }
@@ -551,16 +555,8 @@ fn dump_frame(path: &str, atlas: &font::Atlas) {
         ime.key(code, 1);
         ime.key(code, 0);
     };
-    ime.key(key::L1, 1);
-    ime.key(key::R1, 1); // switch the IME on
-    ime.key(key::R1, 0);
-    ime.key(key::L1, 0);
-    tap(&mut ime, key::UP);
-    tap(&mut ime, key::L2);
-    tap(&mut ime, key::A); // 'a'
-    tap(&mut ime, key::UP);
-    tap(&mut ime, key::A); // 'b'
-    tap(&mut ime, key::DOWN); // page [d e f], cursor on 'e'
+    ime.key(key::TOGGLE, 1); // switch the IME on
+    tap(&mut ime, key::LEFT); // run 1, page [d e f], cursor on 'e'
     let (width, height) = draw::geometry(atlas);
     let mut pixels = vec![0u32; (width * height) as usize];
     draw::render(&ime.view(), atlas, &mut pixels);
