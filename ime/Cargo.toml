@@ -1,0 +1,12 @@
+[package]
+name = "gameshell-ime"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+smithay-client-toolkit = { version = "0.20", default-features = false }
+wayland-client = "0.31"
+libc = "0.2"
+
+[build-dependencies]
+ab_glyph = "0.2"

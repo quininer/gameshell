@@ -1261,6 +1261,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gameshell-ime"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "libc",
+ "smithay-client-toolkit 0.20.0",
+ "wayland-client",
+]
+
+[[package]]
 name = "gameshell-launcher"
 version = "0.1.0"
 dependencies = [
