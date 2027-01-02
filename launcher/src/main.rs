@@ -894,6 +894,12 @@ mod tests {
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         load_window_sync(&ui, &session.borrow(), 0);
         save_snapshot(&ui, "snapshot");
+        ui.set_launching(true);
+        ui.set_wobble(1.0);
+        let wobble_pos = ui.window().take_snapshot().expect("snapshot");
+        ui.set_wobble(-1.0);
+        let wobble_neg = ui.window().take_snapshot().expect("snapshot");
+        assert_ne!(wobble_pos.as_bytes(), wobble_neg.as_bytes());
 
         // Move the selection two apps to the right; let the slide animation
         // settle before the second frame.
