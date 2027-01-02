@@ -6,9 +6,39 @@ mod launch;
 /// Minimum time the launch wobble stays visible even if the app grabs focus
 /// immediately, so fast-starting apps still show it.
 const SHAKE_MIN: Duration = Duration::from_millis(500);
-/// Hops per second of the launch bounce.
-const WOBBLE_HZ: f32 = 2.2;
+/// One lift-off, hover and settle cycle of the launch hop.
+const HOP_PERIOD: Duration = Duration::from_millis(2800);
+/// Time the hop amplitude fades out when the wobble stops.
+const HOP_FADE: Duration = Duration::from_millis(300);
 const TAU: f32 = std::f32::consts::TAU;
+
+fn ease_out_cubic(u: f32) -> f32 {
+    let k = 1.0 - u;
+    1.0 - k * k * k
+}
+
+fn ease_in_out_cubic(u: f32) -> f32 {
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        let k = -2.0 * u + 2.0;
+        1.0 - k * k * k / 2.0
+    }
+}
+
+/// Height factor of one launch hop: a decisive rise, a hovering dwell at the
+/// top, a softer fall and a short rest, mirroring a poké ball's lift-off.
+fn hop_height(phase: f32) -> f32 {
+    if phase < 0.30 {
+        ease_out_cubic(phase / 0.30)
+    } else if phase < 0.62 {
+        1.0 + 0.04 * (TAU * 2.0 * (phase - 0.30) / 0.32).sin()
+    } else if phase < 0.94 {
+        1.0 - ease_in_out_cubic((phase - 0.62) / 0.32)
+    } else {
+        0.0
+    }
+}
 
 slint::include_modules!();
 
@@ -229,6 +259,7 @@ struct StatusMonitor {
     shake: Rc<RefCell<slint::Timer>>,
     shake_stop: Rc<Cell<bool>>,
     shake_at: Rc<RefCell<Option<Instant>>>,
+    shake_fade: Rc<RefCell<Option<Duration>>>,
     error_timer: Rc<RefCell<slint::Timer>>,
     wifi_pid: Arc<AtomicU32>,
     wifi_running: Arc<AtomicBool>,
@@ -245,6 +276,7 @@ impl StatusMonitor {
             shake: Rc::new(RefCell::new(slint::Timer::default())),
             shake_stop: Rc::new(Cell::new(false)),
             shake_at: Rc::new(RefCell::new(None)),
+            shake_fade: Rc::new(RefCell::new(None)),
             error_timer: Rc::new(RefCell::new(slint::Timer::default())),
             wifi_pid: Arc::new(AtomicU32::new(0)),
             wifi_running: Arc::new(AtomicBool::new(false)),
@@ -294,7 +326,9 @@ impl StatusMonitor {
         let stopper = self.shake.clone();
         let stop = self.shake_stop.clone();
         let at = self.shake_at.clone();
+        let fade = self.shake_fade.clone();
         *at.borrow_mut() = Some(Instant::now());
+        *fade.borrow_mut() = None;
         stop.set(false);
         timer.borrow_mut().start(
             slint::TimerMode::Repeated,
@@ -304,23 +338,28 @@ impl StatusMonitor {
                     stopper.borrow_mut().stop();
                     return;
                 };
-                if stop.get() {
-                    let done = at
-                        .borrow()
-                        .map(|t| t.elapsed() >= SHAKE_MIN)
-                        .unwrap_or(true);
-                    if done {
+                let elapsed = at.borrow().map(|t| t.elapsed()).unwrap_or_default();
+                let seconds = elapsed.as_secs_f32();
+                let mut envelope = 1.0;
+                if stop.get() && elapsed >= SHAKE_MIN {
+                    if fade.borrow().is_none() {
+                        *fade.borrow_mut() = Some(elapsed);
+                    }
+                    let start = fade.borrow().unwrap_or(elapsed);
+                    envelope = (1.0 - (elapsed - start).as_secs_f32()
+                        / HOP_FADE.as_secs_f32())
+                        .max(0.0);
+                    if envelope == 0.0 {
                         stopper.borrow_mut().stop();
                         at.borrow_mut().take();
+                        fade.borrow_mut().take();
                         ui.set_wobble(0.0);
                         ui.set_launching(false);
+                        return;
                     }
-                    return;
                 }
-                let elapsed = at.borrow().map(|t| t.elapsed()).unwrap_or_default();
-                let phase = elapsed.as_secs_f32() * TAU * WOBBLE_HZ;
-                // |sin| bounces off zero like a ball on the ground.
-                ui.set_wobble((phase * 0.5).sin().abs());
+                ui.set_wobble(hop_height((seconds / HOP_PERIOD.as_secs_f32()) % 1.0)
+                    * envelope);
             },
         );
     }
@@ -338,6 +377,7 @@ impl StatusMonitor {
         self.shake.borrow_mut().stop();
         self.shake_stop.set(false);
         self.shake_at.borrow_mut().take();
+        self.shake_fade.borrow_mut().take();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_wobble(0.0);
             ui.set_launching(false);

@@ -61,7 +61,8 @@ export component Main inherits Window {
     in property <int> wifi-bars: -1;
     // True from launching an app until the launcher loses focus to it.
     in property <bool> launching: false;
-    // 0..1 bounce height of the launch hop; lifts the selected tile.
+    // 0..1 height factor of the launch hop; lifts the tile a third of its
+    // size at full height.
     in property <float> wobble: 0;
     // Last launch failure, shown as a toast until it times out.
     in property <string> launch-error: "";
@@ -112,10 +113,10 @@ export component Main inherits Window {
             + (idx - root.selected-f) * root.slot * (1 + 0.8 * root.page-f)
             - size / 2;
         // The name label hides on a built-in page, so centre there. The
-        // launching tile hops like a poké ball about to open.
+        // launching tile lifts off, hovers and settles like a poké ball.
         y: root.height * (0.44 + 0.06 * root.page-f) - size / 2
             + (idx == root.selected && root.launching
-                ? -root.wobble * 6px
+                ? -root.wobble * size * 0.35
                 : 0px);
         width: size;
         height: size;
