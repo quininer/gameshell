@@ -100,6 +100,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+        // Icon decodes allocate large transient buffers; keeping them in
+        // mmap'd chunks lets freed pages return to the OS immediately.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
     }
 
     let session = Rc::new(RefCell::new(Session::new()));
@@ -618,6 +621,9 @@ fn free_icons(ui: &Main) {
     }
     if freed {
         ui.set_apps(ModelRc::from(apps.as_slice()));
+        unsafe {
+            libc::malloc_trim(0);
+        }
     }
 }
 
