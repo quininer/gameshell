@@ -36,7 +36,7 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2::{self as im_keyboard, ZwpInputMethodKeyboardGrabV2},
     zwp_input_method_manager_v2::{self as im_manager, ZwpInputMethodManagerV2},
     zwp_input_method_v2::{self as im, ZwpInputMethodV2},
-    zwp_input_popup_surface_v2::{self as im_popup, ZwpInputPopupSurfaceV2},
+    zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
 };
 
 use ime::{key, Action, Ime, Inject};
@@ -44,14 +44,12 @@ use ime::{key, Action, Ime, Inject};
 fn main() {
     let mut demo = false;
     let mut demo_delay = 0.0;
-    let mut demo_assume_on = false;
     let mut dump = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
             "--demo-delay" => demo_delay = args.next().expect("--demo-delay needs a value").parse().expect("--demo-delay needs a number"),
-            "--demo-assume-on" => demo_assume_on = true,
             "--dump" => dump = Some(args.next().expect("--dump needs a value")),
             other => panic!("gameshell-ime: unknown argument '{other}'"),
         }
@@ -96,9 +94,8 @@ fn main() {
         passthrough: Passthrough::open(),
         popup: Some(popup),
         overlay,
-        text_rect: None,
         done_serial: 0,
-        demo: Demo::new(demo_assume_on),
+        demo: Demo::new(),
         echo: demo,
         keys_logged: 0,
         atlas,
@@ -148,7 +145,6 @@ struct App {
     #[allow(dead_code)]
     popup: Option<ZwpInputPopupSurfaceV2>,
     overlay: wl_surface::WlSurface,
-    text_rect: Option<(i32, i32, i32, i32)>,
     done_serial: u32,
     demo: Demo,
     echo: bool,
@@ -302,20 +298,13 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
 
 impl Dispatch<ZwpInputPopupSurfaceV2, ()> for App {
     fn event(
-        state: &mut App,
+        _state: &mut App,
         _proxy: &ZwpInputPopupSurfaceV2,
-        event: im_popup::Event,
+        _event: <ZwpInputPopupSurfaceV2 as wayland_client::Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<App>,
     ) {
-        if let im_popup::Event::TextInputRectangle { x, y, width, height } = event {
-            let rect = (x, y, width, height);
-            if state.text_rect != Some(rect) {
-                eprintln!("gameshell-ime: text input rectangle {x} {y} {width} {height}");
-                state.text_rect = Some(rect);
-            }
-        }
     }
 }
 
@@ -451,9 +440,9 @@ struct Demo {
 }
 
 impl Demo {
-    fn new(assume_on: bool) -> Self {
+    fn new() -> Self {
         Demo {
-            script: demo_script(assume_on),
+            script: demo_script(),
             index: 0,
         }
     }
@@ -465,19 +454,15 @@ impl Demo {
     }
 }
 
-/// The scripted key sequence. With `assume_on` the leading and trailing
-/// toggles are left out, for runs where the compositor already activated
-/// the IME (a focused text input enables it).
-fn demo_script(assume_on: bool) -> Vec<(u16, i32)> {
+/// The scripted key sequence: take over, open, type, close.
+fn demo_script() -> Vec<(u16, i32)> {
     fn tap(script: &mut Vec<(u16, i32)>, code: u16) {
         script.push((code, 1));
         script.push((code, 0));
     }
     let mut script = Vec::new();
     script.push((key::ACTIVATE, 1)); // take the keyboard over, pass-through
-    if !assume_on {
-        script.push((key::TOGGLE, 1)); // open the input state
-    }
+    script.push((key::TOGGLE, 1)); // open the input state
     tap(&mut script, key::Y); // 'a'
     tap(&mut script, key::B); // 'b'
     tap(&mut script, key::DOWN); // the run with pages
@@ -491,9 +476,7 @@ fn demo_script(assume_on: bool) -> Vec<(u16, i32)> {
     tap(&mut script, key::B); // '8'
     tap(&mut script, key::RIGHT); // bottom row again
     tap(&mut script, key::B); // '0'
-    if !assume_on {
-        script.push((key::TOGGLE, 1)); // close the input state
-    }
+    script.push((key::TOGGLE, 1)); // close the input state
     for _ in 0..6 {
         script.push((0, 0)); // pause before looping
     }
@@ -598,7 +581,7 @@ mod tests {
     fn the_demo_script_types_text() {
         let mut ime = Ime::new();
         let mut typed = String::new();
-        for (code, value) in demo_script(false) {
+        for (code, value) in demo_script() {
             let actions = match code {
                 key::TOGGLE if value == 1 => ime.gesture(),
                 key::ACTIVATE if value == 1 => ime.activate(),
