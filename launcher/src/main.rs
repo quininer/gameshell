@@ -192,6 +192,9 @@ impl Session {
         };
         // The built-in clock has no argv; keep the columns aligned.
         session.argvs.push(&[]);
+        // The id column needs the clock too, or every later index reads the
+        // next app's id.
+        session.ids.push(Builtin::Clock.id());
         for entry in loaded {
             session.kinds.push(None);
             session.ids.push(&entry.id);
@@ -933,6 +936,9 @@ mod tests {
         ui.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         let count = session.borrow().names.len();
+        // Every column stays index-aligned, including the built-in clock.
+        assert_eq!(session.borrow().ids.ends.len(), count);
+        let _ = session.borrow().ids.get(count - 1);
         ui.invoke_select((count - 1) as i32);
         // A stale selection index must not panic the launch path.
         ui.invoke_launch(count as i32);
