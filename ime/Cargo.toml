@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+argh = "0.1"
 smithay-client-toolkit = { version = "0.20", default-features = false }
 wayland-client = "0.31"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }

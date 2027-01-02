@@ -9,13 +9,16 @@
 //! while the input method is active (software rendered through wl_shm).
 
 mod draw;
+mod event;
 mod font;
 mod freq;
 mod ime;
 mod layout;
+mod uds;
 
 use std::{
-    env, fs,
+    fs,
+    os::fd::AsRawFd,
     time::{Duration, Instant},
 };
 
@@ -41,19 +44,44 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 
 use ime::{key, Action, Ime, Inject};
 
+#[derive(argh::FromArgs)]
+#[argh(description = "A nine-key style IME for the RG35XX SP.")]
+struct Args {
+    /// signal the running IME to activate instead of starting one
+    #[argh(subcommand)]
+    command: Option<Command>,
+    /// type a scripted demo instead of real input
+    #[argh(switch)]
+    demo: bool,
+    /// seconds the demo waits before it starts typing
+    #[argh(option)]
+    demo_delay: Option<f64>,
+    /// write one rendered frame to this file and exit
+    #[argh(option)]
+    dump: Option<String>,
+}
+
+#[derive(argh::FromArgs)]
+#[argh(subcommand)]
+enum Command {
+    /// signal the running IME to activate instead of starting one
+    Active(Active),
+}
+
+/// Signal the running IME to activate instead of starting one.
+#[derive(argh::FromArgs)]
+#[argh(subcommand, name = "active")]
+struct Active {}
+
 fn main() {
-    let mut demo = false;
-    let mut demo_delay = 0.0;
-    let mut dump = None;
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--demo" => demo = true,
-            "--demo-delay" => demo_delay = args.next().expect("--demo-delay needs a value").parse().expect("--demo-delay needs a number"),
-            "--dump" => dump = Some(args.next().expect("--dump needs a value")),
-            other => panic!("gameshell-ime: unknown argument '{other}'"),
-        }
+    let args: Args = argh::from_env();
+    if let Some(Command::Active(_)) = args.command {
+        send_active_signal();
+        return;
     }
+    let demo = args.demo;
+    let demo_delay = args.demo_delay.unwrap_or(0.0);
+    let dump = args.dump;
     let atlas = font::Atlas::load();
     if let Some(path) = dump {
         dump_frame(&path, &atlas);
@@ -91,7 +119,6 @@ fn main() {
         ime: Ime::new(),
         im,
         im_keyboard: None,
-        passthrough: Passthrough::open(),
         popup: Some(popup),
         overlay,
         done_serial: 0,
@@ -102,33 +129,53 @@ fn main() {
         exiting: false,
     };
 
+    let listener = uds::Listener::bind();
+    // One poll over the wayland socket and the activation channel drives
+    // everything: wayland events, activation and the demo ticks.
+    let backend = conn.backend();
+    let mut wait = event::Wait::new(backend.poll_fd().as_raw_fd(), listener.fd());
     let mut next_tick = Instant::now() + Duration::from_secs_f64(demo_delay);
     loop {
+        let timeout = if demo {
+            Some(next_tick.saturating_duration_since(Instant::now()))
+        } else {
+            None
+        };
+        let Some(ready) = wait.wait(timeout) else {
+            break;
+        };
+        if ready.wayland {
+            if let Some(guard) = conn.prepare_read() {
+                if let Err(err) = guard.read() {
+                    if !would_block(&err) {
+                        eprintln!("gameshell-ime: wayland read failed: {err:?}");
+                        break;
+                    }
+                }
+            }
+            if let Err(err) = event_queue.dispatch_pending(&mut app) {
+                eprintln!("gameshell-ime: wayland dispatch failed: {err:?}");
+                break;
+            }
+        }
+        if ready.control {
+            while listener.take() {}
+            // The channel only arrives while idle: the keyboard is not
+            // grabbed then, so activation is all it can mean.
+            eprintln!("gameshell-ime: activation");
+            let actions = app.ime.activate();
+            app.apply(&qh, actions);
+        }
         if demo && Instant::now() >= next_tick {
-            // The demo script drives the pace; pump everything alongside it.
             next_tick = Instant::now() + Duration::from_millis(450);
             let (code, value) = app.demo.next();
             let actions = match code {
-                key::TOGGLE if value == 1 => app.ime.gesture(),
-                key::ACTIVATE if value == 1 => app.ime.activate(),
+                key::TOGGLE if value == 1 => app.ime.toggle(),
                 _ => app.ime.key(code, value),
             };
-            app.apply(&conn, &qh, actions);
-        }
-        if let Some(guard) = conn.prepare_read() {
-            if let Err(err) = guard.read() {
-                if !would_block(&err) {
-                    eprintln!("gameshell-ime: wayland read failed: {err:?}");
-                    break;
-                }
-            }
-        }
-        if let Err(err) = event_queue.dispatch_pending(&mut app) {
-            eprintln!("gameshell-ime: wayland dispatch failed: {err:?}");
-            break;
+            app.apply(&qh, actions);
         }
         conn.flush().ok();
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -140,7 +187,6 @@ struct App {
     ime: Ime,
     im: ZwpInputMethodV2,
     im_keyboard: Option<ZwpInputMethodKeyboardGrabV2>,
-    passthrough: Option<Passthrough>,
     /// The role object; the surface must outlive it (protocol requirement).
     #[allow(dead_code)]
     popup: Option<ZwpInputPopupSurfaceV2>,
@@ -155,32 +201,17 @@ struct App {
 
 impl App {
     /// Turn the state machine's actions into protocol requests.
-    fn apply(&mut self, conn: &Connection, qh: &QueueHandle<App>, actions: Vec<Action>) {
+    fn apply(&mut self, qh: &QueueHandle<App>, actions: Vec<Action>) {
         for action in actions {
             match action {
                 Action::Grab if self.im_keyboard.is_none() => {
-                    if self.passthrough.is_some() {
-                        eprintln!("gameshell-ime: on");
-                        self.im_keyboard = Some(self.im.grab_keyboard(qh, ()));
-                    } else {
-                        eprintln!("gameshell-ime: no passthrough device; staying out of the way");
-                    }
+                    eprintln!("gameshell-ime: on");
+                    self.im_keyboard = Some(self.im.grab_keyboard(qh, ()));
                 }
                 Action::Grab => {}
                 Action::Ungrab => {
                     eprintln!("gameshell-ime: off");
                     self.im_keyboard = None;
-                }
-                // A pass-through key: drop the grab so the event written to the
-                // passthrough device reaches the focused surface, then take
-                // the grab back.
-                Action::Forward(code, value) => {
-                    if let Some(device) = &mut self.passthrough {
-                        self.im_keyboard = None;
-                        conn.flush().ok();
-                        device.send(code, value);
-                        self.im_keyboard = Some(self.im.grab_keyboard(qh, ()));
-                    }
                 }
                 // The compositor shows and places the popup surface while the
                 // input method is active; the box itself is painted now, since
@@ -266,25 +297,14 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
         _proxy: &ZwpInputMethodV2,
         event: im::Event,
         _data: &(),
-        conn: &Connection,
-        qh: &QueueHandle<App>,
+        _conn: &Connection,
+        _qh: &QueueHandle<App>,
     ) {
         match event {
-            // Focus drives the takeover: pass-through while focused, nothing
-            // at all without one; L1+R1 switches to processing.
-            im::Event::Activate => {
-                eprintln!("gameshell-ime: activate");
-                let actions = state.ime.activate();
-                if !actions.is_empty() {
-                    state.apply(conn, qh, actions);
-                }
-            }
-            im::Event::Deactivate => {
-                eprintln!("gameshell-ime: deactivate");
-                let actions = state.ime.deactivate();
-                if !actions.is_empty() {
-                    state.apply(conn, qh, actions);
-                }
+            // The input state no longer follows the text input: the signal
+            // switches it. Focus only matters for where the box anchors.
+            im::Event::Activate | im::Event::Deactivate => {
+                eprintln!("gameshell-ime: text input focus changed");
             }
             im::Event::Done => state.done_serial += 1,
             im::Event::Unavailable => {
@@ -314,7 +334,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
         _proxy: &ZwpInputMethodKeyboardGrabV2,
         event: im_keyboard::Event,
         _data: &(),
-        conn: &Connection,
+        _conn: &Connection,
         qh: &QueueHandle<App>,
     ) {
         if let im_keyboard::Event::Key { key, state: key_state, .. } = event {
@@ -332,7 +352,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
             }
             state.keys_logged += 1;
             let actions = state.ime.key(code, value);
-            state.apply(conn, qh, actions);
+            state.apply(qh, actions);
         }
     }
 }
@@ -461,7 +481,6 @@ fn demo_script() -> Vec<(u16, i32)> {
         script.push((code, 0));
     }
     let mut script = Vec::new();
-    script.push((key::ACTIVATE, 1)); // take the keyboard over, pass-through
     script.push((key::TOGGLE, 1)); // open the input state
     tap(&mut script, key::Y); // 'a'
     tap(&mut script, key::B); // 'b'
@@ -483,86 +502,13 @@ fn demo_script() -> Vec<(u16, i32)> {
     script
 }
 
-/// The keys the forwarder maps, which the IME may hand back to the
-/// application while it holds the grab but processes nothing.
-const FORWARD_KEYS: [u16; 15] = [
-    1, 14, 28, 29, 42, 57, 59, 60, 102, 103, 105, 106, 107, 108, 125,
-];
-
-/// A uinput virtual keyboard the IME writes pass-through keys into: with the grab
-/// dropped for the duration of the write, the focused surface receives them.
-struct Passthrough {
-    writer: std::fs::File,
-}
-
-impl Passthrough {
-    fn open() -> Option<Self> {
-        use std::os::unix::io::AsRawFd;
-        let file = std::fs::OpenOptions::new().write(true).open("/dev/uinput").ok()?;
-        let writer = file.try_clone().ok()?;
-        let fd = file.as_raw_fd();
-        const EV_KEY: libc::c_ushort = 0x01;
-        let ioctl = |what: &str, request: libc::Ioctl, arg: usize| -> Result<(), ()> {
-            if unsafe { libc::ioctl(fd, request, arg) } < 0 {
-                eprintln!("gameshell-ime: {what}: {}", std::io::Error::last_os_error());
-                Err(())
-            } else {
-                Ok(())
-            }
-        };
-        ioctl("UI_SET_EVBIT", libc::_IO(b'U' as u32, 100), EV_KEY as usize).ok()?;
-        for &key in &FORWARD_KEYS {
-            ioctl("UI_SET_KEYBIT", libc::_IO(b'U' as u32, 101), key as usize).ok()?;
-        }
-        let mut name = [0 as libc::c_char; libc::UINPUT_MAX_NAME_SIZE];
-        for (slot, &byte) in name.iter_mut().zip(b"gameshell-ime-pass") {
-            *slot = byte as libc::c_char;
-        }
-        let setup = libc::uinput_setup {
-            id: libc::input_id {
-                bustype: 0x03,
-                vendor: 0x1234,
-                product: 0x5679,
-                version: 1,
-            },
-            name,
-            ff_effects_max: 0,
-        };
-        ioctl(
-            "UI_DEV_SETUP",
-            libc::_IOW::<libc::uinput_setup>(b'U' as u32, 3),
-            (&setup as *const libc::uinput_setup) as usize,
-        )
-        .ok()?;
-        ioctl("UI_DEV_CREATE", libc::_IO(b'U' as u32, 1), 0).ok()?;
-        Some(Self { writer })
-    }
-
-    fn send(&self, code: u16, value: i32) {
-        use std::io::Write;
-        let event = |type_: libc::c_ushort, code: libc::c_ushort, value: libc::c_int| {
-            libc::input_event {
-                time: libc::timeval { tv_sec: 0, tv_usec: 0 },
-                type_,
-                code,
-                value,
-            }
-        };
-        let key = event(0x01, code, value);
-        let syn = event(0x00, 0, 0);
-        let bytes = |ev: &libc::input_event| -> &[u8] {
-            unsafe {
-                std::slice::from_raw_parts(
-                    (ev as *const libc::input_event).cast::<u8>(),
-                    std::mem::size_of::<libc::input_event>(),
-                )
-            }
-        };
-        let mut writer = &self.writer;
-        let _ = writer.write_all(bytes(&key));
-        let _ = writer.write_all(bytes(&syn));
+/// `gameshell-ime active`: one byte to the first IME socket that answers.
+fn send_active_signal() {
+    if !uds::activate() {
+        eprintln!("gameshell-ime active: no running IME found");
     }
 }
+
 
 fn would_block(err: &wayland_client::backend::WaylandError) -> bool {
     matches!(
@@ -583,8 +529,7 @@ mod tests {
         let mut typed = String::new();
         for (code, value) in demo_script() {
             let actions = match code {
-                key::TOGGLE if value == 1 => ime.gesture(),
-                key::ACTIVATE if value == 1 => ime.activate(),
+                key::TOGGLE if value == 1 => ime.toggle(),
                 _ => ime.key(code, value),
             };
             for action in actions {

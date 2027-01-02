@@ -16,11 +16,8 @@ pub mod key {
     pub const R1: u16 = 42; // KEY_LEFTSHIFT  (BTN_TR)
     pub const SELECT: u16 = 59; // KEY_F1         (BTN_SELECT)
     pub const START: u16 = 60; // KEY_F2         (BTN_START)
-    /// Synthetic code: the on/off toggle, as the control channel sends it
-    /// and as the demo script plays it.
+    /// Synthetic code: the on/off toggle, as the demo script plays it.
     pub const TOGGLE: u16 = 0xffff;
-    /// Synthetic code: the demo script asks for the takeover grab.
-    pub const ACTIVATE: u16 = 0xfffe;
     pub const L2: u16 = 102; // KEY_HOME       (BTN_TL2)
     pub const UP: u16 = 103;
     pub const LEFT: u16 = 105;
@@ -42,21 +39,14 @@ pub enum Action {
     Ungrab,
     Show,
     Hide,
-    /// A key that belongs to the application while the IME holds the grab
-    /// but processes nothing: the main loop drops the grab, writes the event to
-    /// its passthrough device and grabs again.
-    Forward(u16, i32),
     Inject(Inject),
     Redraw,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum State {
-    /// No text input focused: no grab, the IME sees nothing.
-    Off,
-    /// Grabbed, but the IME processes nothing: every key goes straight on
-    /// to the application.
-    PassThrough,
+    /// No grab: the application receives the keys directly.
+    Idle,
     /// Grabbed and processing: the IME intercepts the keys, edits them and
     /// shows the box.
     Processing,
@@ -82,49 +72,20 @@ pub struct Ime {
     cursor: usize,
     l1_held: bool,
     r1_held: bool,
-    combo_ready: bool,
-    /// Keys forwarded to the application while the gesture forms; they get
-    /// a synthetic release when the input state opens.
-    held_forward: Vec<u16>,
 }
 
 impl Ime {
     pub fn new() -> Self {
         Ime {
             modes: crate::layout::modes(),
-            state: State::Off,
+            state: State::Idle,
             mode: 0,
             buffer: Vec::new(),
             run: None,
             cursor: 0,
             l1_held: false,
             r1_held: false,
-            combo_ready: true,
-            held_forward: Vec::new(),
         }
-    }
-
-    /// The compositor gave a text input focus: take the keyboard over in
-    /// the pass-through state until the gesture switches to processing.
-    pub fn activate(&mut self) -> Vec<Action> {
-        let mut out = Vec::new();
-        if self.state == State::Off {
-            self.state = State::PassThrough;
-            out.push(Action::Grab);
-        }
-        out
-    }
-
-    /// The compositor deactivated the input method (the text input lost
-    /// focus): give the keyboard back entirely.
-    pub fn deactivate(&mut self) -> Vec<Action> {
-        let mut out = Vec::new();
-        if self.state != State::Off {
-            self.state = State::Off;
-            self.run = None;
-            out.push(Action::Ungrab);
-        }
-        out
     }
 
     pub fn view(&self) -> View<'_> {
@@ -148,61 +109,32 @@ impl Ime {
     pub fn key(&mut self, code: u16, value: i32) -> Vec<Action> {
         let mut out = Vec::new();
         match self.state {
-            State::Off => {}
-            State::PassThrough => self.pass_key(code, value, &mut out),
+            // Without a grab no keys reach the IME at all.
+            State::Idle => {}
             State::Processing => self.process_key(code, value, &mut out),
         }
         out
-    }
-
-    /// The pass-through state: the grab is held so the L1+R1 gesture is
-    /// seen, but the IME processes nothing - every key belongs to the
-    /// application.
-    fn pass_key(&mut self, code: u16, value: i32, out: &mut Vec<Action>) {
-        if value == 1 {
-            match code {
-                key::L1 => self.l1_held = true,
-                key::R1 => self.r1_held = true,
-                _ => {}
-            }
-            if self.combo_ready
-                && ((code == key::L1 && self.r1_held) || (code == key::R1 && self.l1_held))
-            {
-                self.start_processing(out);
-                return;
-            }
-        }
-        if value == 0 {
-            match code {
-                key::L1 => self.l1_held = false,
-                key::R1 => self.r1_held = false,
-                _ => {}
-            }
-            self.held_forward.retain(|c| *c != code);
-            if !self.l1_held && !self.r1_held {
-                self.combo_ready = true;
-            }
-        }
-        if value == 1 && matches!(code, key::L1 | key::R1) {
-            self.held_forward.push(code);
-        }
-        out.push(Action::Forward(code, value));
     }
 
     /// The processing state: the IME intercepts the keys, edits them and
     /// commits what is confirmed.
     fn process_key(&mut self, code: u16, value: i32, mut out: &mut Vec<Action>) {
         if value == 1 {
-            match code {
-                key::L1 => self.l1_held = true,
-                key::R1 => self.r1_held = true,
-                _ => {}
+            if code == key::L1 {
+                self.l1_held = true;
             }
-            if self.combo_ready
-                && ((code == key::L1 && self.r1_held) || (code == key::R1 && self.l1_held))
-            {
-                self.stop_processing(out);
-                return;
+            if code == key::R1 {
+                self.r1_held = true;
+            }
+            // L1+R1 together is the off gesture: whichever arrives second
+            // while the other is held closes the input state.
+            let other_held = match code {
+                key::L1 => self.r1_held,
+                key::R1 => self.l1_held,
+                _ => false,
+            };
+            if other_held {
+                self.close(&mut out);
             }
             match code {
                 key::UP => self.pick(0, &mut out),
@@ -226,9 +158,6 @@ impl Ime {
                 key::R1 => self.r1_held = false,
                 _ => {}
             }
-            if !self.l1_held && !self.r1_held {
-                self.combo_ready = true;
-            }
         }
     }
 
@@ -236,19 +165,14 @@ impl Ime {
         self.state = State::Processing;
         self.run = Some(0);
         self.cursor = crate::layout::default_cursor(&self.modes[self.mode].runs[0], 0);
-        self.combo_ready = false;
+        out.push(Action::Grab);
         out.push(Action::Show);
-        // The gesture pressed keys the application was going to get: lift
-        // them there with synthetic releases.
-        for held in self.held_forward.drain(..) {
-            out.push(Action::Forward(held, 0));
-        }
     }
 
     fn stop_processing(&mut self, out: &mut Vec<Action>) {
-        self.state = State::PassThrough;
+        self.state = State::Idle;
         self.run = None;
-        self.combo_ready = true;
+        out.push(Action::Ungrab);
         out.push(Action::Hide);
     }
 
@@ -259,21 +183,28 @@ impl Ime {
     }
 
     /// Whether the IME is processing input (intercepting keys, showing
-    /// the box) as opposed to passing them through.
+    /// the box) as opposed to leaving the keys alone.
     pub fn processing(&self) -> bool {
         self.state == State::Processing
     }
 
-    /// The L1+R1 gesture without its forwarding side effects, for the demo
-    /// script and the tests.
-    pub fn gesture(&mut self) -> Vec<Action> {
+    /// Switch the input state: take the keyboard over and show the box, or
+    /// give both back. The TOGGLE key and the demo script call this.
+    pub fn toggle(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
-        self.l1_held = false;
-        self.r1_held = false;
         match self.state {
-            State::PassThrough => self.start_processing(&mut out),
+            State::Idle => self.start_processing(&mut out),
             State::Processing => self.stop_processing(&mut out),
-            State::Off => {}
+        }
+        out
+    }
+
+    /// Activate from idle. The activation signal only arrives while the
+    /// keyboard is not grabbed, so this is always an activation.
+    pub fn activate(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.state == State::Idle {
+            self.start_processing(&mut out);
         }
         out
     }
@@ -357,42 +288,42 @@ mod tests {
 
     /// Start processing input.
     fn on(ime: &mut Ime) {
-        ime.activate();
-        ime.gesture();
+        ime.toggle();
     }
 
     #[test]
-    fn gesture_switches_the_input_state() {
+    fn toggle_switches_the_input_state() {
         let mut ime = Ime::new();
         assert!(!ime.processing());
-        ime.activate();
-        assert_eq!(ime.gesture(), vec![Action::Show]);
+        assert_eq!(ime.toggle(), vec![Action::Grab, Action::Show]);
         assert!(ime.processing());
-        assert_eq!(ime.gesture(), vec![Action::Hide]);
+        assert_eq!(ime.toggle(), vec![Action::Ungrab, Action::Hide]);
         assert!(!ime.processing());
     }
 
     #[test]
-    fn pass_through_forwards_keys_and_starts_processing_on_the_gesture() {
+    fn l1_then_r1_closes_the_input_state() {
         let mut ime = Ime::new();
-        ime.activate();
-        assert_eq!(ime.key(key::A, 1), vec![Action::Forward(key::A, 1)]);
-        assert_eq!(ime.key(key::A, 0), vec![Action::Forward(key::A, 0)]);
-        // The gesture keys go to the app while it forms; the completing
-        // press opens the input state and lifts them with a release.
-        ime.key(key::L1, 1);
-        assert_eq!(
-            ime.key(key::R1, 1),
-            vec![Action::Show, Action::Forward(key::L1, 0)]
-        );
-        assert!(ime.processing());
+        on(&mut ime);
+        assert_eq!(ime.key(key::L1, 1), vec![]);
+        assert_eq!(ime.key(key::R1, 1), vec![Action::Ungrab, Action::Hide]);
+        assert!(!ime.processing());
+    }
+
+    #[test]
+    fn r1_then_l1_closes_the_input_state() {
+        let mut ime = Ime::new();
+        on(&mut ime);
+        assert_eq!(ime.key(key::R1, 1), vec![]);
+        assert_eq!(ime.key(key::L1, 1), vec![Action::Ungrab, Action::Hide]);
+        assert!(!ime.processing());
     }
 
     #[test]
     fn start_closes_the_input_state() {
         let mut ime = Ime::new();
         on(&mut ime);
-        assert_eq!(ime.key(key::START, 1), vec![Action::Hide]);
+        assert_eq!(ime.key(key::START, 1), vec![Action::Ungrab, Action::Hide]);
         assert!(!ime.processing());
     }
 

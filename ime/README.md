@@ -4,18 +4,19 @@ Nine-key style text entry for the RG35XX SP: a Wayland input method
 (`zwp_input_method_v2`) for the gamepad that `rg35xxsp-keymap` remaps
 into plain keys.
 
-It follows the focused text input: nothing focused, no grab. Focused, it
-takes the keyboard over in the *pass-through* state — keys go straight
-on to the application, no box — and L1+R1 switches to the *processing*
-state, where it intercepts the keys, shows a floating box and commits
-with Y/B/A (X backspaces). L1+R1 or START returns to pass-through;
-losing the text input releases the grab.
+It holds no grab until the input state opens, so the application always
+receives the keys directly. L1+R1 — rg35xxsp-keymap sees it, reading the
+joypad without grabbing — runs `gameshell-ime active`, which connects to
+the IME's unix socket under XDG_RUNTIME_DIR: the IME takes the keyboard
+over (grab), shows the box and processes input until L1+R1 again or
+START hands it back. The event loop is one poll over the wayland socket
+and the IME's listening socket; there are no periodic wakeups.
 
 ## Keys
 
 | key                 | action                                        |
 | ------------------- | --------------------------------------------- |
-| L1+R1 (Ctrl+Shift)  | toggle pass-through / processing              |
+| L1+R1 (Ctrl+Shift)  | open (forwarder) / close while processing    |
 | D-pad               | pick a character run; press again to cycle its pages |
 | L2 / R2             | turn the pages of the selected run            |
 | Y / B / A           | commit the 1st / 2nd / 3rd character of the page (L1: uppercase) |
