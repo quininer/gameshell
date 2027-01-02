@@ -6,6 +6,9 @@ mod launch;
 /// Minimum time the launch wobble stays visible even if the app grabs focus
 /// immediately, so fast-starting apps still show it.
 const SHAKE_MIN: Duration = Duration::from_millis(500);
+/// Wobble frequency of the launch animation, in hertz.
+const WOBBLE_HZ: f32 = 2.2;
+const TAU: f32 = std::f32::consts::TAU;
 
 slint::include_modules!();
 
@@ -293,31 +296,30 @@ impl StatusMonitor {
         let at = self.shake_at.clone();
         *at.borrow_mut() = Some(Instant::now());
         stop.set(false);
-        if let Some(ui) = weak.upgrade() {
-            ui.set_shake(true);
-        }
         timer.borrow_mut().start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(120),
+            Duration::from_millis(30),
             move || {
                 let Some(ui) = weak.upgrade() else {
                     stopper.borrow_mut().stop();
                     return;
                 };
-                if !stop.get() {
-                    ui.set_shake(!ui.get_shake());
+                if stop.get() {
+                    let done = at
+                        .borrow()
+                        .map(|t| t.elapsed() >= SHAKE_MIN)
+                        .unwrap_or(true);
+                    if done {
+                        stopper.borrow_mut().stop();
+                        at.borrow_mut().take();
+                        ui.set_wobble(0.0);
+                        ui.set_launching(false);
+                    }
                     return;
                 }
-                let done = at
-                    .borrow()
-                    .map(|t| t.elapsed() >= SHAKE_MIN)
-                    .unwrap_or(true);
-                if done {
-                    stopper.borrow_mut().stop();
-                    at.borrow_mut().take();
-                    ui.set_shake(false);
-                    ui.set_launching(false);
-                }
+                let elapsed = at.borrow().map(|t| t.elapsed()).unwrap_or_default();
+                let phase = elapsed.as_secs_f32() * TAU * WOBBLE_HZ;
+                ui.set_wobble(phase.sin());
             },
         );
     }
@@ -336,7 +338,7 @@ impl StatusMonitor {
         self.shake_stop.set(false);
         self.shake_at.borrow_mut().take();
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_shake(false);
+            ui.set_wobble(0.0);
             ui.set_launching(false);
         }
     }

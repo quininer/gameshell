@@ -61,8 +61,8 @@ export component Main inherits Window {
     in property <int> wifi-bars: -1;
     // True from launching an app until the launcher loses focus to it.
     in property <bool> launching: false;
-    // Toggled while launching; wobbles the selected tile.
-    in property <bool> shake: false;
+    // Smooth -1..1 wobble drive while launching; tilts the selected tile.
+    in property <float> wobble: 0;
     // Last launch failure, shown as a toast until it times out.
     in property <string> launch-error: "";
 
@@ -110,10 +110,10 @@ export component Main inherits Window {
             : root.base * factor;
         x: root.width / 2
             + (idx - root.selected-f) * root.slot * (1 + 0.8 * root.page-f)
-            - size / 2
-            + (idx == root.selected && root.launching
-                ? (root.shake ? 2px : -2px)
-                : 0px);
+            - size / 2;
+        transform-rotation: idx == root.selected && root.launching
+            ? root.wobble * 2.5deg
+            : 0deg;
         // The name label hides on a built-in page, so centre there.
         y: root.height * (0.44 + 0.06 * root.page-f) - size / 2;
         width: size;
