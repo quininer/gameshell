@@ -54,10 +54,13 @@ list in rough usage order.
     ./target/release/gameshell-ime --demo     # scripted UI walkthrough
     ./target/release/gameshell-ime --device NAME
 
-The build rasterises DejaVu Sans Mono into the binary (`ttf-dejavu`, or
-set `GAMESHELL_IME_FONT`). The floating box is a wlr-layer-shell surface
-(niri: bottom centre, no keyboard focus) drawn in software through
-`wl_shm`; the whole process stays around 2 MB RSS.
+The monospace face is resolved from the system font configuration at
+startup (fontique, the same font stack the launcher's slint uses;
+override with `GAMESHELL_IME_FONT`) and the ASCII atlas is rasterised
+once into memory — no font files are embedded and the build needs no
+font package. The floating box is a wlr-layer-shell
+surface (niri: bottom centre, no keyboard focus) drawn in software
+through `wl_shm`; the whole process stays around 2 MB RSS.
 
 ## Run at startup
 

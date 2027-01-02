@@ -1,6 +1,6 @@
 //! Software rendering of the floating box into an ARGB32 pixel buffer.
 
-use crate::{glyphs, ime::View};
+use crate::{font::Atlas, ime::View};
 
 pub const PAD: u32 = 8;
 const BUF_CELLS: u32 = 16;
@@ -12,24 +12,24 @@ const DIM: u32 = 0xFF_90_90_90;
 const SEL_BG: u32 = 0xFF_FF_FF_FF;
 const SEL_FG: u32 = 0xFF_14_14_14;
 
-pub fn geometry() -> (u32, u32) {
+pub fn geometry(atlas: &Atlas) -> (u32, u32) {
     // badge + gap + three slots + gap + "n/m"
     let cells = BUF_CELLS.max(11);
-    let width = PAD * 2 + glyphs::CELL_W * cells;
-    let height = PAD * 2 + glyphs::CELL_H * 2;
+    let width = PAD * 2 + atlas.cell_w * cells;
+    let height = PAD * 2 + atlas.cell_h * 2;
     (width, height)
 }
 
-pub fn render(view: &View, px: &mut [u32]) {
-    let (width, height) = geometry();
+pub fn render(view: &View, atlas: &Atlas, px: &mut [u32]) {
+    let (width, height) = geometry(atlas);
     debug_assert_eq!(px.len(), (width * height) as usize);
     for pixel in px.iter_mut() {
         *pixel = BG;
     }
     frame(px, width, height);
 
-    let cell_w = glyphs::CELL_W;
-    let cell_h = glyphs::CELL_H;
+    let cell_w = atlas.cell_w;
+    let cell_h = atlas.cell_h;
     let top = PAD;
     let bottom = PAD + cell_h;
 
@@ -38,12 +38,12 @@ pub fn render(view: &View, px: &mut [u32]) {
     let tail = &view.buffer[view.buffer.len() - shown..];
     let mut x = PAD;
     for ch in tail {
-        glyph(px, width, height, *ch, x, top, FG);
+        glyph(px, width, height, *ch, x, top, FG, atlas);
         x += cell_w;
     }
 
     // Mode badge.
-    text(px, width, height, view.mode, PAD, bottom, DIM);
+    text(px, width, height, view.mode, PAD, bottom, DIM, atlas);
 
     let right = width - PAD;
     match &view.page {
@@ -53,28 +53,28 @@ pub fn render(view: &View, px: &mut [u32]) {
                 let cx = left + i as u32 * cell_w;
                 if i == page.selected {
                     rect(px, width, height, cx, bottom, cell_w, cell_h, SEL_BG);
-                    glyph(px, width, height, *ch, cx, bottom, SEL_FG);
+                    glyph(px, width, height, *ch, cx, bottom, SEL_FG, atlas);
                 } else {
-                    glyph(px, width, height, *ch, cx, bottom, FG);
+                    glyph(px, width, height, *ch, cx, bottom, FG, atlas);
                 }
             }
             let label = format!("{}/{}", page.no, page.total);
-            text(px, width, height, &label, right - label.len() as u32 * cell_w, bottom, DIM);
+            text(px, width, height, &label, right - label.len() as u32 * cell_w, bottom, DIM, atlas);
         }
         None => {
-            text(px, width, height, "d-pad", right - 5 * cell_w, bottom, DIM);
+            text(px, width, height, "d-pad", right - 5 * cell_w, bottom, DIM, atlas);
         }
     }
 }
 
-fn glyph(px: &mut [u32], width: u32, height: u32, ch: char, x: u32, y: u32, fg: u32) {
+fn glyph(px: &mut [u32], width: u32, height: u32, ch: char, x: u32, y: u32, fg: u32, atlas: &Atlas) {
     if !(0x20..0x7f).contains(&(ch as u32)) {
         return;
     }
-    let cell_w = glyphs::CELL_W as usize;
-    let cell_h = glyphs::CELL_H as usize;
+    let cell_w = atlas.cell_w as usize;
+    let cell_h = atlas.cell_h as usize;
     let area = cell_w * cell_h;
-    let src = &glyphs::ALPHA[ch as usize * area..][..area];
+    let src = &atlas.alpha[ch as usize * area..][..area];
     for row in 0..cell_h {
         for col in 0..cell_w {
             let alpha = src[row * cell_w + col];
@@ -92,11 +92,11 @@ fn glyph(px: &mut [u32], width: u32, height: u32, ch: char, x: u32, y: u32, fg: 
     }
 }
 
-fn text(px: &mut [u32], width: u32, height: u32, s: &str, x: u32, y: u32, fg: u32) {
+fn text(px: &mut [u32], width: u32, height: u32, s: &str, x: u32, y: u32, fg: u32, atlas: &Atlas) {
     let mut x = x;
     for ch in s.chars() {
-        glyph(px, width, height, ch, x, y, fg);
-        x += glyphs::CELL_W;
+        glyph(px, width, height, ch, x, y, fg, atlas);
+        x += atlas.cell_w;
     }
 }
 

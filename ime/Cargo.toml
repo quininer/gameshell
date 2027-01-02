@@ -7,6 +7,8 @@ edition = "2021"
 smithay-client-toolkit = { version = "0.20", default-features = false }
 wayland-client = "0.31"
 libc = "0.2"
-
-[build-dependencies]
 ab_glyph = "0.2"
+fontique = { version = "0.12", default-features = false, features = [
+    "system",
+    "fontconfig-dlopen",
+] }

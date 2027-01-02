@@ -6,7 +6,7 @@
 //! injects the confirmed text via its own uinput virtual keyboard.
 
 mod draw;
-mod glyphs;
+mod font;
 mod ime;
 mod layout;
 mod uinput;
@@ -64,8 +64,9 @@ fn main() {
             other => panic!("gameshell-ime: unknown argument '{other}'"),
         }
     }
+    let atlas = font::Atlas::load();
     if let Some(path) = dump {
-        dump_frame(&path);
+        dump_frame(&path, &atlas);
         return;
     }
     let device = device.unwrap_or_else(|| DEFAULT_DEVICE.to_string());
@@ -81,7 +82,7 @@ fn main() {
     let shm = Shm::bind(&globals, &qh).expect("gameshell-ime: wl_shm");
     let registry_state = RegistryState::new(&globals);
     let output_state = OutputState::new(&globals, &qh);
-    let (width, height) = draw::geometry();
+    let (width, height) = draw::geometry(&atlas);
     let pool =
         SlotPool::new((width * height * 4) as usize, &shm).expect("gameshell-ime: slot pool");
 
@@ -95,6 +96,7 @@ fn main() {
         ime: Ime::new(),
         keyboard: uinput::Keyboard::open(),
         demo: Demo::new(),
+        atlas,
         layer: None,
         dirty: false,
         frame_pending: false,
@@ -178,6 +180,7 @@ struct App {
     ime: Ime,
     keyboard: uinput::Keyboard,
     demo: Demo,
+    atlas: font::Atlas,
     layer: Option<LayerSurface>,
     dirty: bool,
     frame_pending: bool,
@@ -188,7 +191,7 @@ impl App {
         if self.layer.is_some() {
             return;
         }
-        let (width, height) = draw::geometry();
+        let (width, height) = draw::geometry(&self.atlas);
         let surface = self.compositor.create_surface(qh);
         let layer = self
             .layer_shell
@@ -220,7 +223,7 @@ impl App {
         }
         self.dirty = false;
         let Some(layer) = self.layer.as_ref() else { return };
-        let (width, height) = draw::geometry();
+        let (width, height) = draw::geometry(&self.atlas);
         let stride = (width * 4) as i32;
         let Ok((buffer, canvas)) =
             self.pool.create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
@@ -231,7 +234,7 @@ impl App {
             let pixels: &mut [u32] = unsafe {
                 std::slice::from_raw_parts_mut(canvas.as_mut_ptr().cast(), canvas.len() / 4)
             };
-            draw::render(&self.ime.view(), pixels);
+            draw::render(&self.ime.view(), &self.atlas, pixels);
         }
         layer.wl_surface().damage_buffer(0, 0, width as i32, height as i32);
         if buffer.attach_to(layer.wl_surface()).is_ok() {
@@ -490,7 +493,7 @@ fn would_block(err: &wayland_client::backend::WaylandError) -> bool {
 
 /// Render a representative frame to a PPM file; a debug aid that needs
 /// neither the joypad device nor a compositor.
-fn dump_frame(path: &str) {
+fn dump_frame(path: &str, atlas: &font::Atlas) {
     let mut ime = Ime::new();
     let tap = |ime: &mut Ime, code: u16| {
         ime.key(code, 1);
@@ -506,9 +509,9 @@ fn dump_frame(path: &str) {
     tap(&mut ime, key::UP);
     tap(&mut ime, key::A); // 'b'
     tap(&mut ime, key::DOWN); // page [d e f], cursor on 'e'
-    let (width, height) = draw::geometry();
+    let (width, height) = draw::geometry(atlas);
     let mut pixels = vec![0u32; (width * height) as usize];
-    draw::render(&ime.view(), &mut pixels);
+    draw::render(&ime.view(), atlas, &mut pixels);
     // PPM has no alpha; composite over a mid grey.
     let base = 0xFF30_3030;
     let mut out = Vec::with_capacity((width * height * 3) as usize + 64);

@@ -1265,6 +1265,7 @@ name = "gameshell-ime"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "fontique",
  "libc",
  "smithay-client-toolkit 0.20.0",
  "wayland-client",
