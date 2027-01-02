@@ -226,6 +226,7 @@ struct StatusMonitor {
     shake: Rc<RefCell<slint::Timer>>,
     shake_stop: Rc<Cell<bool>>,
     shake_at: Rc<RefCell<Option<Instant>>>,
+    error_timer: Rc<RefCell<slint::Timer>>,
     wifi_pid: Arc<AtomicU32>,
     wifi_running: Arc<AtomicBool>,
 }
@@ -241,6 +242,7 @@ impl StatusMonitor {
             shake: Rc::new(RefCell::new(slint::Timer::default())),
             shake_stop: Rc::new(Cell::new(false)),
             shake_at: Rc::new(RefCell::new(None)),
+            error_timer: Rc::new(RefCell::new(slint::Timer::default())),
             wifi_pid: Arc::new(AtomicU32::new(0)),
             wifi_running: Arc::new(AtomicBool::new(false)),
         }
@@ -337,6 +339,24 @@ impl StatusMonitor {
             ui.set_shake(false);
             ui.set_launching(false);
         }
+    }
+
+    /// Show a launch failure as a toast for a few seconds.
+    fn show_error(&self, message: String) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        ui.set_launch_error(message.as_str().into());
+        let weak = self.ui.clone();
+        self.error_timer.borrow_mut().start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(4000),
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_launch_error("".into());
+                }
+            },
+        );
     }
 
     /// Refresh the clock now and arm the next minute-boundary tick.
@@ -685,6 +705,7 @@ fn wire(
             let cwd = session.cwds[index].clone();
             if let Err(error) = launch::launch(&argv, cwd.as_deref()) {
                 eprintln!("gameshell: failed to launch {id}: {error}");
+                monitor.borrow().show_error(format!("{id}: {error}"));
                 return;
             }
             session.history.record(&id);
