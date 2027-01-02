@@ -93,6 +93,7 @@ fn main() {
         ime: Ime::new(),
         im,
         im_keyboard: None,
+        passthrough: Passthrough::open(),
         popup: Some(popup),
         overlay,
         text_rect: None,
@@ -106,38 +107,31 @@ fn main() {
 
     let mut next_tick = Instant::now() + Duration::from_secs_f64(demo_delay);
     loop {
-        if demo {
-            // The demo script drives the pace; pump Wayland alongside it.
-            if Instant::now() >= next_tick {
-                next_tick = Instant::now() + Duration::from_millis(450);
-                let (code, value) = app.demo.next();
-                let actions = app.ime.key(code, value);
-                app.apply(&qh, actions);
-            }
-            if let Some(guard) = conn.prepare_read() {
-                if let Err(err) = guard.read() {
-                    if !would_block(&err) {
-                        eprintln!("gameshell-ime: wayland read failed: {err:?}");
-                        break;
-                    }
+        if demo && Instant::now() >= next_tick {
+            // The demo script drives the pace; pump everything alongside it.
+            next_tick = Instant::now() + Duration::from_millis(450);
+            let (code, value) = app.demo.next();
+            let actions = match code {
+                key::TOGGLE if value == 1 => app.ime.gesture(),
+                key::ACTIVATE if value == 1 => app.ime.activate(),
+                _ => app.ime.key(code, value),
+            };
+            app.apply(&conn, &qh, actions);
+        }
+        if let Some(guard) = conn.prepare_read() {
+            if let Err(err) = guard.read() {
+                if !would_block(&err) {
+                    eprintln!("gameshell-ime: wayland read failed: {err:?}");
+                    break;
                 }
             }
-            if let Err(err) = event_queue.dispatch_pending(&mut app) {
-                eprintln!("gameshell-ime: wayland dispatch failed: {err:?}");
-                break;
-            }
-            conn.flush().ok();
-            std::thread::sleep(Duration::from_millis(10));
-        } else {
-            // Keys, focus changes and frames all arrive as Wayland events.
-            if let Err(err) = event_queue.blocking_dispatch(&mut app) {
-                eprintln!("gameshell-ime: wayland dispatch failed: {err:?}");
-                break;
-            }
         }
-        if app.exiting {
+        if let Err(err) = event_queue.dispatch_pending(&mut app) {
+            eprintln!("gameshell-ime: wayland dispatch failed: {err:?}");
             break;
         }
+        conn.flush().ok();
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -149,6 +143,7 @@ struct App {
     ime: Ime,
     im: ZwpInputMethodV2,
     im_keyboard: Option<ZwpInputMethodKeyboardGrabV2>,
+    passthrough: Option<Passthrough>,
     /// The role object; the surface must outlive it (protocol requirement).
     #[allow(dead_code)]
     popup: Option<ZwpInputPopupSurfaceV2>,
@@ -164,18 +159,33 @@ struct App {
 
 impl App {
     /// Turn the state machine's actions into protocol requests.
-    fn apply(&mut self, qh: &QueueHandle<App>, actions: Vec<Action>) {
+    fn apply(&mut self, conn: &Connection, qh: &QueueHandle<App>, actions: Vec<Action>) {
         for action in actions {
             match action {
                 Action::Grab if self.im_keyboard.is_none() => {
-                    eprintln!("gameshell-ime: on");
-                    self.im_keyboard = Some(self.im.grab_keyboard(qh, ()));
+                    if self.passthrough.is_some() {
+                        eprintln!("gameshell-ime: on");
+                        self.im_keyboard = Some(self.im.grab_keyboard(qh, ()));
+                    } else {
+                        eprintln!("gameshell-ime: no passthrough device; staying out of the way");
+                    }
                 }
                 Action::Ungrab => {
                     eprintln!("gameshell-ime: off");
                     self.im_keyboard = None;
                 }
                 Action::Grab => {}
+                // An idle key: drop the grab so the event written to the
+                // passthrough device reaches the focused surface, then take
+                // the grab back.
+                Action::Forward(code, value) => {
+                    if let Some(device) = &mut self.passthrough {
+                        self.im_keyboard = None;
+                        conn.flush().ok();
+                        device.send(code, value);
+                        self.im_keyboard = Some(self.im.grab_keyboard(qh, ()));
+                    }
+                }
                 // The compositor shows and places the popup surface while the
                 // input method is active; the box itself is painted now, since
                 // the surface only composes (and thus maps) once it commits.
@@ -192,13 +202,6 @@ impl App {
                         eprint!("\u{8}");
                     }
                     self.im.delete_surrounding_text(1, 0);
-                    self.im.commit(self.done_serial);
-                }
-                Action::Inject(Inject::Space) => {
-                    if self.echo {
-                        eprint!(" ");
-                    }
-                    self.im.commit_string(" ".to_string());
                     self.im.commit(self.done_serial);
                 }
                 Action::Redraw => self.paint(),
@@ -219,7 +222,15 @@ impl App {
             let pixels: &mut [u32] = unsafe {
                 std::slice::from_raw_parts_mut(canvas.as_mut_ptr().cast(), canvas.len() / 4)
             };
-            draw::render(&self.ime.view(), &self.atlas, pixels);
+            if self.ime.open() {
+                draw::render(&self.ime.view(), &self.atlas, pixels);
+            } else {
+                // The compositor keeps the popup surface mapped while a text
+                // input is focused; an all-transparent frame hides the box.
+                for pixel in pixels.iter_mut() {
+                    *pixel = 0;
+                }
+            }
         }
         self.overlay.damage_buffer(0, 0, width as i32, height as i32);
         match buffer.attach_to(&self.overlay) {
@@ -259,16 +270,17 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
         _proxy: &ZwpInputMethodV2,
         event: im::Event,
         _data: &(),
-        _conn: &Connection,
+        conn: &Connection,
         qh: &QueueHandle<App>,
     ) {
         match event {
-            // A text input took focus: switch the IME on and grab the keyboard.
+            // A text input took focus: take the keyboard over, transparent
+            // until the user opens the input state with L1+R1.
             im::Event::Activate => {
                 eprintln!("gameshell-ime: activate");
                 let actions = state.ime.activate();
                 if !actions.is_empty() {
-                    state.apply(qh, actions);
+                    state.apply(conn, qh, actions);
                 }
             }
             // The text input went away: release the keyboard and hide, so the
@@ -277,7 +289,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 eprintln!("gameshell-ime: deactivate");
                 let actions = state.ime.deactivate();
                 if !actions.is_empty() {
-                    state.apply(qh, actions);
+                    state.apply(conn, qh, actions);
                 }
             }
             im::Event::Done => state.done_serial += 1,
@@ -315,7 +327,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
         _proxy: &ZwpInputMethodKeyboardGrabV2,
         event: im_keyboard::Event,
         _data: &(),
-        _conn: &Connection,
+        conn: &Connection,
         qh: &QueueHandle<App>,
     ) {
         if let im_keyboard::Event::Key { key, state: key_state, .. } = event {
@@ -333,7 +345,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
             }
             state.keys_logged += 1;
             let actions = state.ime.key(code, value);
-            state.apply(qh, actions);
+            state.apply(conn, qh, actions);
         }
     }
 }
@@ -463,45 +475,114 @@ fn demo_script(assume_on: bool) -> Vec<(u16, i32)> {
         script.push((code, 1));
         script.push((code, 0));
     }
-    // Hold L1 and press R1 — the Ctrl+Shift gesture toggles the IME.
-    fn combo(script: &mut Vec<(u16, i32)>) {
-        script.push((key::L1, 1));
-        script.push((key::R1, 1));
-        script.push((key::R1, 0));
-        script.push((key::L1, 0));
-    }
     let mut script = Vec::new();
+    script.push((key::ACTIVATE, 1)); // take the keyboard over, transparent
     if !assume_on {
-        combo(&mut script); // switch the IME on
+        script.push((key::TOGGLE, 1)); // open the input state
     }
-    tap(&mut script, key::UP);
-    tap(&mut script, key::L2);
-    tap(&mut script, key::A); // 'a'
-    tap(&mut script, key::UP);
-    tap(&mut script, key::A); // 'b'
-    tap(&mut script, key::DOWN);
-    tap(&mut script, key::DOWN);
-    tap(&mut script, key::A); // 'h', middle of page [g h i]
-    tap(&mut script, key::DOWN);
-    tap(&mut script, key::DOWN);
-    tap(&mut script, key::R2);
+    tap(&mut script, key::Y); // 'a'
+    tap(&mut script, key::B); // 'b'
+    tap(&mut script, key::DOWN); // the run with pages
+    tap(&mut script, key::R2); // page two of it
+    tap(&mut script, key::B); // 'h'
     tap(&mut script, key::A); // 'i'
+    tap(&mut script, key::SELECT); // symbols mode
+    tap(&mut script, key::SELECT);
     tap(&mut script, key::Y); // ' '
     tap(&mut script, key::SELECT);
-    tap(&mut script, key::LEFT);
-    tap(&mut script, key::A); // '8' in digits mode
-    tap(&mut script, key::X); // backspace
-    tap(&mut script, key::RIGHT);
-    tap(&mut script, key::A); // '0' in digits mode
-    tap(&mut script, key::UP);
-    tap(&mut script, key::B); // select, then cancel
+    tap(&mut script, key::SELECT); // digits mode
+    tap(&mut script, key::LEFT); // 789
+    tap(&mut script, key::B); // '8'
+    tap(&mut script, key::RIGHT); // 0
+    tap(&mut script, key::Y); // '0'
     if !assume_on {
-        combo(&mut script); // switch the IME off
+        script.push((key::TOGGLE, 1)); // close the input state
     }
     for _ in 0..6 {
         script.push((0, 0)); // pause before looping
     }
     script
+}
+
+/// The keys the forwarder maps, which the IME may hand back to the
+/// application while it holds the grab but stays idle.
+const FORWARD_KEYS: [u16; 15] = [
+    1, 14, 28, 29, 42, 57, 59, 60, 102, 103, 105, 106, 107, 108, 125,
+];
+
+/// A uinput virtual keyboard the IME writes idle keys into: with the grab
+/// dropped for the duration of the write, the focused surface receives them.
+struct Passthrough {
+    writer: std::fs::File,
+}
+
+impl Passthrough {
+    fn open() -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new().write(true).open("/dev/uinput").ok()?;
+        let writer = file.try_clone().ok()?;
+        let fd = file.as_raw_fd();
+        const EV_KEY: libc::c_ushort = 0x01;
+        let ioctl = |what: &str, request: libc::Ioctl, arg: usize| -> Result<(), ()> {
+            if unsafe { libc::ioctl(fd, request, arg) } < 0 {
+                eprintln!("gameshell-ime: {what}: {}", std::io::Error::last_os_error());
+                Err(())
+            } else {
+                Ok(())
+            }
+        };
+        ioctl("UI_SET_EVBIT", libc::_IO(b'U' as u32, 100), EV_KEY as usize).ok()?;
+        for &key in &FORWARD_KEYS {
+            ioctl("UI_SET_KEYBIT", libc::_IO(b'U' as u32, 101), key as usize).ok()?;
+        }
+        let mut name = [0 as libc::c_char; libc::UINPUT_MAX_NAME_SIZE];
+        for (slot, &byte) in name.iter_mut().zip(b"gameshell-ime-pass") {
+            *slot = byte as libc::c_char;
+        }
+        let setup = libc::uinput_setup {
+            id: libc::input_id {
+                bustype: 0x03,
+                vendor: 0x1234,
+                product: 0x5679,
+                version: 1,
+            },
+            name,
+            ff_effects_max: 0,
+        };
+        ioctl(
+            "UI_DEV_SETUP",
+            libc::_IOW::<libc::uinput_setup>(b'U' as u32, 3),
+            (&setup as *const libc::uinput_setup) as usize,
+        )
+        .ok()?;
+        ioctl("UI_DEV_CREATE", libc::_IO(b'U' as u32, 1), 0).ok()?;
+        Some(Self { writer })
+    }
+
+    fn send(&self, code: u16, value: i32) {
+        use std::io::Write;
+        let event = |type_: libc::c_ushort, code: libc::c_ushort, value: libc::c_int| {
+            libc::input_event {
+                time: libc::timeval { tv_sec: 0, tv_usec: 0 },
+                type_,
+                code,
+                value,
+            }
+        };
+        let key = event(0x01, code, value);
+        let syn = event(0x00, 0, 0);
+        let bytes = |ev: &libc::input_event| -> &[u8] {
+            unsafe {
+                std::slice::from_raw_parts(
+                    (ev as *const libc::input_event).cast::<u8>(),
+                    std::mem::size_of::<libc::input_event>(),
+                )
+            }
+        };
+        let mut writer = &self.writer;
+        let _ = writer.write_all(bytes(&key));
+        let _ = writer.write_all(bytes(&syn));
+    }
 }
 
 fn would_block(err: &wayland_client::backend::WaylandError) -> bool {
@@ -522,10 +603,14 @@ mod tests {
         let mut ime = Ime::new();
         let mut typed = String::new();
         for (code, value) in demo_script(false) {
-            for action in ime.key(code, value) {
+            let actions = match code {
+                key::TOGGLE if value == 1 => ime.gesture(),
+                key::ACTIVATE if value == 1 => ime.activate(),
+                _ => ime.key(code, value),
+            };
+            for action in actions {
                 match action {
                     Action::Inject(Inject::Char(ch)) => typed.push(ch),
-                    Action::Inject(Inject::Space) => typed.push(' '),
                     _ => {}
                 }
             }

@@ -19,8 +19,10 @@ pub struct ModeDef {
     pub runs: Vec<Vec<char>>,
 }
 
-const PUNCTUATION: [char; 20] = [
-    '.', ',', '!', '?', '\'', '"', '-', '_', '/', '@', ':', ';', '(', ')', '&', '%', '$', '#', '*', '=',
+// Space leads: the symb mode is where the space key lives now that Y, X
+// and A commit page positions.
+const PUNCTUATION: [char; 21] = [
+    ' ', '.', ',', '!', '?', '\'', '"', '-', '_', '/', '@', ':', ';', '(', ')', '&', '%', '$', '#', '*', '=',
 ];
 
 pub fn modes() -> [ModeDef; 3] {

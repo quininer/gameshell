@@ -3,7 +3,6 @@
 use crate::{font::Atlas, ime::View};
 
 pub const PAD: u32 = 8;
-const BUF_CELLS: u32 = 16;
 
 const BG: u32 = 0xE614_1414;
 const BORDER: u32 = 0x50_FF_FF_FF;
@@ -13,10 +12,11 @@ const SEL_BG: u32 = 0xFF_FF_FF_FF;
 const SEL_FG: u32 = 0xFF_14_14_14;
 
 pub fn geometry(atlas: &Atlas) -> (u32, u32) {
-    // badge + gap + three slots + gap + "n/m"
-    let cells = BUF_CELLS.max(11);
+    // badge + gap + three slots + gap + "n/m"; the committed text lives in
+    // the application, so the box is a single row.
+    let cells = 16;
     let width = PAD * 2 + atlas.cell_w * cells;
-    let height = PAD * 2 + atlas.cell_h * 2;
+    let height = PAD * 2 + atlas.cell_h;
     (width, height)
 }
 
@@ -30,17 +30,7 @@ pub fn render(view: &View, atlas: &Atlas, px: &mut [u32]) {
 
     let cell_w = atlas.cell_w;
     let cell_h = atlas.cell_h;
-    let top = PAD;
-    let bottom = PAD + cell_h;
-
-    // The tail of the committed text that fits.
-    let shown = view.buffer.len().min(BUF_CELLS as usize);
-    let tail = &view.buffer[view.buffer.len() - shown..];
-    let mut x = PAD;
-    for ch in tail {
-        glyph(px, width, height, *ch, x, top, FG, atlas);
-        x += cell_w;
-    }
+    let bottom = PAD;
 
     // Mode badge.
     text(px, width, height, view.mode, PAD, bottom, DIM, atlas);

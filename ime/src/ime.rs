@@ -16,6 +16,11 @@ pub mod key {
     pub const R1: u16 = 42; // KEY_LEFTSHIFT  (BTN_TR)
     pub const SELECT: u16 = 59; // KEY_F1         (BTN_SELECT)
     pub const START: u16 = 60; // KEY_F2         (BTN_START)
+    /// Synthetic code: the on/off toggle, as the control channel sends it
+    /// and as the demo script plays it.
+    pub const TOGGLE: u16 = 0xffff;
+    /// Synthetic code: the demo script asks for the takeover grab.
+    pub const ACTIVATE: u16 = 0xfffe;
     pub const L2: u16 = 102; // KEY_HOME       (BTN_TL2)
     pub const UP: u16 = 103;
     pub const LEFT: u16 = 105;
@@ -29,7 +34,6 @@ pub mod key {
 pub enum Inject {
     Char(char),
     Backspace,
-    Space,
 }
 
 #[derive(Debug, PartialEq)]
@@ -38,8 +42,22 @@ pub enum Action {
     Ungrab,
     Show,
     Hide,
+    /// A key that belongs to the application while the IME holds the grab
+    /// but stays idle: the main loop drops the grab, writes the event to
+    /// its passthrough device and grabs again.
+    Forward(u16, i32),
     Inject(Inject),
     Redraw,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum State {
+    /// No text input focused: no grab, the IME sees nothing.
+    Off,
+    /// Grabbed and transparent: the keys pass through to the application.
+    Idle,
+    /// Grabbed and typing: the box shows and Y/B/A commit.
+    Open,
 }
 
 pub struct PageView<'a> {
@@ -50,14 +68,13 @@ pub struct PageView<'a> {
 }
 
 pub struct View<'a> {
-    pub buffer: &'a [char],
     pub mode: &'a str,
     pub page: Option<PageView<'a>>,
 }
 
 pub struct Ime {
     modes: [crate::layout::ModeDef; 3],
-    active: bool,
+    state: State,
     mode: usize,
     buffer: Vec<char>,
     run: Option<usize>,
@@ -65,13 +82,16 @@ pub struct Ime {
     l1_held: bool,
     r1_held: bool,
     combo_ready: bool,
+    /// Keys forwarded to the application while the gesture forms; they get
+    /// a synthetic release when the input state opens.
+    held_forward: Vec<u16>,
 }
 
 impl Ime {
     pub fn new() -> Self {
         Ime {
             modes: crate::layout::modes(),
-            active: false,
+            state: State::Off,
             mode: 0,
             buffer: Vec::new(),
             run: None,
@@ -79,25 +99,29 @@ impl Ime {
             l1_held: false,
             r1_held: false,
             combo_ready: true,
+            held_forward: Vec::new(),
         }
     }
 
-    /// The compositor activated the input method (a text input took
-    /// focus): switch it on unless it is already on.
+    /// The compositor gave a text input focus: take the keyboard over, but
+    /// stay transparent until the user opens the input state.
     pub fn activate(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
-        if !self.active {
-            self.toggle(&mut out);
+        if self.state == State::Off {
+            self.state = State::Idle;
+            out.push(Action::Grab);
         }
         out
     }
 
     /// The compositor deactivated the input method (the text input lost
-    /// focus): switch it off unless it is already off.
+    /// focus): give the keyboard back entirely.
     pub fn deactivate(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
-        if self.active {
-            self.toggle(&mut out);
+        if self.state != State::Off {
+            self.state = State::Off;
+            self.run = None;
+            out.push(Action::Ungrab);
         }
         out
     }
@@ -115,7 +139,6 @@ impl Ime {
             }
         });
         View {
-            buffer: &self.buffer,
             mode: mode.name,
             page,
         }
@@ -124,68 +147,137 @@ impl Ime {
     /// Feed one key event (value 0 = release, 1 = press, 2 = repeat).
     pub fn key(&mut self, code: u16, value: i32) -> Vec<Action> {
         let mut out = Vec::new();
-        match value {
-            0 => {
-                match code {
-                    key::L1 => self.l1_held = false,
-                    key::R1 => self.r1_held = false,
-                    _ => return out,
-                }
-                if !self.l1_held && !self.r1_held {
-                    self.combo_ready = true;
-                }
-                return out;
-            }
-            1 => {}
-            _ => return out,
-        }
-        match code {
-            key::L1 => self.l1_held = true,
-            key::R1 => self.r1_held = true,
-            _ => {}
-        }
-        let combo = (code == key::L1 && self.r1_held) || (code == key::R1 && self.l1_held);
-        if combo && self.combo_ready {
-            self.combo_ready = false;
-            self.toggle(&mut out);
-            return out;
-        }
-        if !self.active {
-            return out;
-        }
-        match code {
-            key::UP => self.pick(0, &mut out),
-            key::DOWN => self.pick(1, &mut out),
-            key::LEFT => self.pick(2, &mut out),
-            key::RIGHT => self.pick(3, &mut out),
-            key::L2 => self.slide(-1, &mut out),
-            key::R2 => self.slide(1, &mut out),
-            key::A => self.confirm(&mut out),
-            key::B => self.cancel(&mut out),
-            key::X => self.backspace(&mut out),
-            key::Y => self.space(&mut out),
-            key::SELECT => self.cycle_mode(&mut out),
-            // START is the dedicated off switch: it only ever closes.
-            key::START => out.extend(self.deactivate()),
-            _ => {}
+        match self.state {
+            State::Off => {}
+            State::Idle => self.idle_key(code, value, &mut out),
+            State::Open => self.open_key(code, value, &mut out),
         }
         out
     }
 
-    fn toggle(&mut self, out: &mut Vec<Action>) {
-        self.active = !self.active;
-        self.run = None;
-        if self.active {
-            out.push(Action::Grab);
-            out.push(Action::Show);
-        } else {
-            out.push(Action::Ungrab);
-            out.push(Action::Hide);
+    /// While idle the IME holds the grab but belongs to nobody: every key
+    /// belongs to the application, and the L1+R1 gesture opens the input
+    /// state.
+    fn idle_key(&mut self, code: u16, value: i32, out: &mut Vec<Action>) {
+        if value == 1 {
+            match code {
+                key::L1 => self.l1_held = true,
+                key::R1 => self.r1_held = true,
+                _ => {}
+            }
+            if self.combo_ready
+                && ((code == key::L1 && self.r1_held) || (code == key::R1 && self.l1_held))
+            {
+                self.open_state(out);
+                return;
+            }
         }
+        if value == 0 {
+            match code {
+                key::L1 => self.l1_held = false,
+                key::R1 => self.r1_held = false,
+                _ => {}
+            }
+            self.held_forward.retain(|c| *c != code);
+            if !self.l1_held && !self.r1_held {
+                self.combo_ready = true;
+            }
+        }
+        if value == 1 && matches!(code, key::L1 | key::R1) {
+            self.held_forward.push(code);
+        }
+        out.push(Action::Forward(code, value));
+    }
+
+    fn open_key(&mut self, code: u16, value: i32, mut out: &mut Vec<Action>) {
+        if value == 1 {
+            match code {
+                key::L1 => self.l1_held = true,
+                key::R1 => self.r1_held = true,
+                _ => {}
+            }
+            if self.combo_ready
+                && ((code == key::L1 && self.r1_held) || (code == key::R1 && self.l1_held))
+            {
+                self.idle_state(out);
+                return;
+            }
+            match code {
+                key::UP => self.pick(0, &mut out),
+                key::DOWN => self.pick(1, &mut out),
+                key::LEFT => self.pick(2, &mut out),
+                key::RIGHT => self.pick(3, &mut out),
+                key::L2 => self.page_flip(-1, &mut out),
+                key::R2 => self.page_flip(1, &mut out),
+                key::Y => self.commit_at(0, &mut out),
+                key::B => self.commit_at(1, &mut out),
+                key::A => self.commit_at(2, &mut out),
+                key::X => self.backspace(&mut out),
+                key::SELECT => self.cycle_mode(&mut out),
+                // START is the dedicated off switch: it only ever closes.
+                key::START => self.close(&mut out),
+                _ => {}
+            }
+        } else if value == 0 {
+            match code {
+                key::L1 => self.l1_held = false,
+                key::R1 => self.r1_held = false,
+                _ => {}
+            }
+            if !self.l1_held && !self.r1_held {
+                self.combo_ready = true;
+            }
+        }
+    }
+
+    fn open_state(&mut self, out: &mut Vec<Action>) {
+        self.state = State::Open;
+        self.run = Some(0);
+        self.cursor = crate::layout::default_cursor(&self.modes[self.mode].runs[0], 0);
+        self.combo_ready = false;
+        out.push(Action::Show);
+        // The gesture pressed keys the application was going to get: lift
+        // them there with synthetic releases.
+        for held in self.held_forward.drain(..) {
+            out.push(Action::Forward(held, 0));
+        }
+    }
+
+    fn idle_state(&mut self, out: &mut Vec<Action>) {
+        self.state = State::Idle;
+        self.run = None;
+        self.combo_ready = true;
+        out.push(Action::Hide);
+    }
+
+    fn close(&mut self, out: &mut Vec<Action>) {
+        if self.state == State::Open {
+            self.idle_state(out);
+        }
+    }
+
+    /// Whether the IME is typing into the focused text input.
+    pub fn open(&self) -> bool {
+        self.state == State::Open
+    }
+
+    /// The L1+R1 gesture without its forwarding side effects, for the demo
+    /// script and the tests.
+    pub fn gesture(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.l1_held = false;
+        self.r1_held = false;
+        match self.state {
+            State::Idle => self.open_state(&mut out),
+            State::Open => self.idle_state(&mut out),
+            State::Off => {}
+        }
+        out
     }
 
     fn pick(&mut self, dir: usize, out: &mut Vec<Action>) {
         let run = &self.modes[self.mode].runs[dir];
+        // Pressing the same direction again cycles its pages.
         let page = if self.run == Some(dir) {
             (crate::layout::page_of(self.cursor) + 1) % crate::layout::page_count(run)
         } else {
@@ -196,19 +288,26 @@ impl Ime {
         out.push(Action::Redraw);
     }
 
-    fn slide(&mut self, delta: isize, out: &mut Vec<Action>) {
+    /// L2 / R2 turn the pages of the selected run.
+    fn page_flip(&mut self, delta: isize, out: &mut Vec<Action>) {
         let Some(dir) = self.run else { return };
-        let len = self.modes[self.mode].runs[dir].len();
-        let next = (self.cursor as isize + delta).clamp(0, len as isize - 1) as usize;
-        if next != self.cursor {
-            self.cursor = next;
+        let len = self.modes[self.mode].runs[dir].len() as isize;
+        let next = (self.cursor as isize + delta * crate::layout::PAGE as isize).clamp(0, len - 1);
+        if next as usize != self.cursor {
+            self.cursor = next as usize;
             out.push(Action::Redraw);
         }
     }
 
-    fn confirm(&mut self, out: &mut Vec<Action>) {
+    /// Y / B / A commit the first, second or third character of the page.
+    fn commit_at(&mut self, at: usize, out: &mut Vec<Action>) {
         let Some(dir) = self.run else { return };
-        let ch = self.modes[self.mode].runs[dir][self.cursor];
+        let run = &self.modes[self.mode].runs[dir];
+        let Some(&ch) =
+            crate::layout::page(run, crate::layout::page_of(self.cursor)).get(at)
+        else {
+            return;
+        };
         let ch = if self.l1_held {
             ch.to_ascii_uppercase()
         } else {
@@ -216,35 +315,21 @@ impl Ime {
         };
         self.push_char(ch);
         out.push(Action::Inject(Inject::Char(ch)));
-        self.run = None;
         out.push(Action::Redraw);
     }
 
-    fn cancel(&mut self, out: &mut Vec<Action>) {
-        if self.run.is_some() {
-            self.run = None;
-            out.push(Action::Redraw);
-        } else {
-            self.toggle(out);
-        }
-    }
-
     fn backspace(&mut self, out: &mut Vec<Action>) {
-        if self.buffer.pop().is_some() {
-            out.push(Action::Inject(Inject::Backspace));
-            out.push(Action::Redraw);
-        }
-    }
-
-    fn space(&mut self, out: &mut Vec<Action>) {
-        self.push_char(' ');
-        out.push(Action::Inject(Inject::Space));
+        // Delete our own text first; with nothing left the request still
+        // goes out, so the app deletes its own text instead.
+        self.buffer.pop();
+        out.push(Action::Inject(Inject::Backspace));
         out.push(Action::Redraw);
     }
 
     fn cycle_mode(&mut self, out: &mut Vec<Action>) {
         self.mode = (self.mode + 1) % self.modes.len();
-        self.run = None;
+        self.run = Some(0);
+        self.cursor = crate::layout::default_cursor(&self.modes[self.mode].runs[0], 0);
         out.push(Action::Redraw);
     }
 
@@ -267,48 +352,45 @@ mod tests {
         out
     }
 
-    /// Hold L1 and press R1 — the Ctrl+Shift gesture.
+    /// Take over and open the input state.
     fn on(ime: &mut Ime) {
-        ime.key(key::L1, 1);
-        ime.key(key::R1, 1);
-        ime.key(key::R1, 0);
-        ime.key(key::L1, 0);
+        ime.activate();
+        ime.gesture();
     }
 
     #[test]
-    fn combo_toggles_the_ime() {
+    fn gesture_switches_the_input_state() {
         let mut ime = Ime::new();
-        assert!(ime.key(key::L1, 1).is_empty());
-        assert_eq!(ime.key(key::R1, 1), vec![Action::Grab, Action::Show]);
-        ime.key(key::R1, 0);
-        ime.key(key::L1, 0);
-        ime.key(key::L1, 1);
-        assert_eq!(ime.key(key::R1, 1), vec![Action::Ungrab, Action::Hide]);
-        ime.key(key::R1, 0);
-        ime.key(key::L1, 0);
+        assert!(!ime.open());
+        ime.activate();
+        assert_eq!(ime.gesture(), vec![Action::Show]);
+        assert!(ime.open());
+        assert_eq!(ime.gesture(), vec![Action::Hide]);
+        assert!(!ime.open());
     }
 
     #[test]
-    fn start_closes_the_ime() {
+    fn idle_forwards_keys_and_opens_on_the_gesture() {
+        let mut ime = Ime::new();
+        ime.activate();
+        assert_eq!(ime.key(key::A, 1), vec![Action::Forward(key::A, 1)]);
+        assert_eq!(ime.key(key::A, 0), vec![Action::Forward(key::A, 0)]);
+        // The gesture keys go to the app while it forms; the completing
+        // press opens the input state and lifts them with a release.
+        ime.key(key::L1, 1);
+        assert_eq!(
+            ime.key(key::R1, 1),
+            vec![Action::Show, Action::Forward(key::L1, 0)]
+        );
+        assert!(ime.open());
+    }
+
+    #[test]
+    fn start_closes_the_input_state() {
         let mut ime = Ime::new();
         on(&mut ime);
-        assert_eq!(ime.key(key::START, 1), vec![Action::Ungrab, Action::Hide]);
-        // Once off, START stays quiet.
-        assert!(ime.key(key::START, 1).is_empty());
-    }
-
-    #[test]
-    fn held_combo_does_not_retoggle() {
-        let mut ime = Ime::new();
-        ime.key(key::L1, 1);
-        assert_eq!(ime.key(key::R1, 1), vec![Action::Grab, Action::Show]);
-        // R1 still held: auto-repeat and fresh presses must stay quiet.
-        assert!(ime.key(key::R1, 2).is_empty());
-        assert!(ime.key(key::L1, 0).is_empty());
-        assert!(ime.key(key::R1, 0).is_empty());
-        // Both released: the combo re-arms and toggles back off.
-        assert!(ime.key(key::L1, 1).is_empty());
-        assert_eq!(ime.key(key::R1, 1), vec![Action::Ungrab, Action::Hide]);
+        assert_eq!(ime.key(key::START, 1), vec![Action::Hide]);
+        assert!(!ime.open());
     }
 
     #[test]
@@ -323,49 +405,55 @@ mod tests {
     }
 
     #[test]
-    fn same_direction_cycles_pages() {
+    fn l2_and_r2_turn_the_pages() {
         let mut ime = Ime::new();
         on(&mut ime);
+        // Run 0 is a single page; run 1 ("defghijk") has three.
         press(&mut ime, key::DOWN);
-        press(&mut ime, key::DOWN);
+        press(&mut ime, key::R2);
         let page = ime.view().page.unwrap();
         assert_eq!(page.chars, &['g', 'h', 'i'][..]);
         assert_eq!(page.no, 2);
+        press(&mut ime, key::L2);
+        assert_eq!(ime.view().page.unwrap().no, 1);
+        // Clamped at both ends.
+        for _ in 0..10 {
+            press(&mut ime, key::R2);
+        }
+        assert_eq!(ime.view().page.unwrap().chars, &['j', 'k'][..]);
+        for _ in 0..10 {
+            press(&mut ime, key::L2);
+        }
+        assert_eq!(ime.view().page.unwrap().chars, &['d', 'e', 'f'][..]);
+    }
+
+    #[test]
+    fn pressing_a_direction_again_cycles_its_pages() {
+        let mut ime = Ime::new();
+        on(&mut ime);
+        press(&mut ime, key::DOWN); // run 1, first page
+        press(&mut ime, key::DOWN);
+        assert_eq!(ime.view().page.unwrap().no, 2);
         press(&mut ime, key::DOWN);
         assert_eq!(ime.view().page.unwrap().no, 3);
+        // Circular: one press past the last page returns to the first.
         press(&mut ime, key::DOWN);
         assert_eq!(ime.view().page.unwrap().no, 1);
     }
 
     #[test]
-    fn sliding_crosses_page_boundaries() {
+    fn yba_commit_the_page_positions() {
         let mut ime = Ime::new();
         on(&mut ime);
-        press(&mut ime, key::DOWN); // page [d e f], cursor e
-        press(&mut ime, key::R2); // f
-        press(&mut ime, key::R2); // g, first letter of page 2
-        let page = ime.view().page.unwrap();
-        assert_eq!(page.chars, &['g', 'h', 'i'][..]);
-        assert_eq!(page.selected, 0);
-        press(&mut ime, key::L2);
-        assert_eq!(ime.view().page.unwrap().chars, &['d', 'e', 'f'][..]);
-        // Clamped at the run edges.
-        for _ in 0..10 {
-            press(&mut ime, key::L2);
-        }
-        assert_eq!(ime.view().page.unwrap().selected, 0);
-    }
-
-    #[test]
-    fn confirm_injects_and_clears_the_selection() {
-        let mut ime = Ime::new();
-        on(&mut ime);
-        press(&mut ime, key::UP);
-        press(&mut ime, key::L2); // cursor on 'a'
-        let out = press(&mut ime, key::A);
-        assert!(out.contains(&Action::Inject(Inject::Char('a'))));
-        assert_eq!(ime.view().buffer, &['a'][..]);
-        assert!(ime.view().page.is_none());
+        press(&mut ime, key::Y); // a
+        press(&mut ime, key::B); // b
+        press(&mut ime, key::A); // c
+        assert_eq!(ime.buffer, &['a', 'b', 'c'][..]);
+        // The run stays open; the next page is one R2 away.
+        press(&mut ime, key::DOWN);
+        press(&mut ime, key::R2);
+        press(&mut ime, key::B); // h of [g h i]
+        assert_eq!(ime.buffer, &['a', 'b', 'c', 'h'][..]);
     }
 
     #[test]
@@ -373,36 +461,22 @@ mod tests {
         let mut ime = Ime::new();
         on(&mut ime);
         ime.key(key::L1, 1);
-        press(&mut ime, key::UP);
-        press(&mut ime, key::L2);
-        let out = press(&mut ime, key::A);
-        assert!(out.contains(&Action::Inject(Inject::Char('A'))));
-        assert_eq!(ime.view().buffer, &['A'][..]);
+        press(&mut ime, key::Y);
+        assert_eq!(ime.buffer, &['A'][..]);
     }
 
     #[test]
-    fn b_cancels_the_selection_then_exits() {
+    fn x_deletes_our_text_then_forwards() {
         let mut ime = Ime::new();
         on(&mut ime);
-        press(&mut ime, key::UP);
-        assert_eq!(press(&mut ime, key::B), vec![Action::Redraw]);
-        assert!(ime.view().page.is_none());
-        assert_eq!(press(&mut ime, key::B), vec![Action::Ungrab, Action::Hide]);
-    }
-
-    #[test]
-    fn backspace_and_space() {
-        let mut ime = Ime::new();
-        on(&mut ime);
-        press(&mut ime, key::UP);
-        press(&mut ime, key::L2);
-        press(&mut ime, key::A); // 'a'
+        press(&mut ime, key::Y); // a
         let out = press(&mut ime, key::X);
         assert!(out.contains(&Action::Inject(Inject::Backspace)));
-        assert!(ime.view().buffer.is_empty());
-        let out = press(&mut ime, key::Y);
-        assert!(out.contains(&Action::Inject(Inject::Space)));
-        assert_eq!(ime.view().buffer, &[' '][..]);
+        assert!(ime.buffer.is_empty());
+        // Nothing of ours left: the request still goes out, so the app
+        // deletes its own text.
+        let out = press(&mut ime, key::X);
+        assert!(out.contains(&Action::Inject(Inject::Backspace)));
     }
 
     #[test]
@@ -429,15 +503,12 @@ mod tests {
     }
 
     #[test]
-    fn the_compositor_triggers_the_ime() {
+    fn the_ime_takes_over_on_activate() {
         let mut ime = Ime::new();
-        assert_eq!(ime.activate(), vec![Action::Grab, Action::Show]);
-        assert!(ime.activate().is_empty());
-        assert_eq!(ime.deactivate(), vec![Action::Ungrab, Action::Hide]);
-        assert!(ime.deactivate().is_empty());
-        // The Ctrl+Shift gesture still toggles while grabbed.
-        ime.activate();
-        ime.key(key::L1, 1);
-        assert_eq!(ime.key(key::R1, 1), vec![Action::Ungrab, Action::Hide]);
+        // Without a text input there is no grab and nothing to answer to.
+        assert!(ime.key(key::A, 1).is_empty());
+        assert_eq!(ime.activate(), vec![Action::Grab]);
+        assert_eq!(ime.deactivate(), vec![Action::Ungrab]);
     }
+
 }
