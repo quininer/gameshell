@@ -1242,6 +1242,7 @@ dependencies = [
  "libc",
  "smithay-client-toolkit 0.20.0",
  "wayland-client",
+ "wayland-protocols-misc",
 ]
 
 [[package]]

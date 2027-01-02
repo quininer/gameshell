@@ -1,24 +1,20 @@
 //! gameshell-ime: nine-key style text entry for the RG35XX SP.
 //!
-//! Reads the KEY_* events that rg35xxsp-keymap forwards from the built-in
-//! gamepad, runs a T9-like selection state machine, shows the floating box
-//! as a wlr-layer-shell surface (software rendered through wl_shm) and
-//! injects the confirmed text via its own uinput virtual keyboard.
+//! A Wayland input method (zwp_input_method_v2): the compositor
+//! activates it when a text input takes focus, the KEY_* codes that
+//! rg35xxsp-keymap forwards from the built-in gamepad arrive through
+//! the input method keyboard grab, the confirmed text is committed to
+//! the focused text input, and the floating box is drawn as a
+//! wlr-layer-shell surface (software rendered through wl_shm).
 
 mod draw;
 mod font;
+mod freq;
 mod ime;
 mod layout;
-mod uinput;
-mod freq;
 
 use std::{
     env, fs,
-    fs::File,
-    io::Read,
-    mem::size_of,
-    os::unix::io::AsRawFd,
-    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -39,26 +35,25 @@ use smithay_client_toolkit::{
 };
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_output, wl_shm, wl_surface},
-    Connection, QueueHandle,
+    protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface},
+    Connection, Dispatch, QueueHandle, WEnum,
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_keyboard_grab_v2::{self as im_keyboard, ZwpInputMethodKeyboardGrabV2},
+    zwp_input_method_manager_v2::{self as im_manager, ZwpInputMethodManagerV2},
+    zwp_input_method_v2::{self as im, ZwpInputMethodV2},
 };
 
 use ime::{key, Action, Ime, Inject};
 
-const DEFAULT_DEVICE: &str = "rg35xxsp-keymap";
-const EV_KEY: u16 = 1;
-const EVIOCGRAB: libc::Ioctl = libc::_IO(b'E' as u32, 0x90);
-const EVIOCGNAME: libc::Ioctl = libc::_IOR::<[libc::c_char; 256]>(b'E' as u32, 0x06);
 const MARGIN_BOTTOM: i32 = 12;
 
 fn main() {
-    let mut device = None;
     let mut demo = false;
     let mut dump = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--device" => device = Some(args.next().expect("--device needs a value")),
             "--demo" => demo = true,
             "--dump" => dump = Some(args.next().expect("--dump needs a value")),
             other => panic!("gameshell-ime: unknown argument '{other}'"),
@@ -69,9 +64,7 @@ fn main() {
         dump_frame(&path, &atlas);
         return;
     }
-    let device = device.unwrap_or_else(|| DEFAULT_DEVICE.to_string());
 
-    let mut src = if demo { None } else { Some(open_device(&device)) };
     let conn = Connection::connect_to_env()
         .expect("gameshell-ime: cannot connect to the Wayland compositor");
     let (globals, mut event_queue) =
@@ -82,6 +75,12 @@ fn main() {
     let shm = Shm::bind(&globals, &qh).expect("gameshell-ime: wl_shm");
     let registry_state = RegistryState::new(&globals);
     let output_state = OutputState::new(&globals, &qh);
+    let seat: wl_seat::WlSeat =
+        globals.bind(&qh, 1..=5, ()).expect("gameshell-ime: wl_seat");
+    let manager: ZwpInputMethodManagerV2 = globals
+        .bind(&qh, 1..=1, ())
+        .expect("gameshell-ime: zwp_input_method_manager_v2 (the compositor must speak the input method protocol)");
+    let im = manager.get_input_method(&seat, &qh, ());
     let (width, height) = draw::geometry(&atlas);
     let pool =
         SlotPool::new((width * height * 4) as usize, &shm).expect("gameshell-ime: slot pool");
@@ -94,85 +93,52 @@ fn main() {
         registry_state,
         output_state,
         ime: Ime::new(),
-        keyboard: uinput::Keyboard::open(),
+        im,
+        im_keyboard: None,
+        done_serial: 0,
         demo: Demo::new(),
+        echo: demo,
         atlas,
         layer: None,
         dirty: false,
         frame_pending: false,
+        exiting: false,
     };
 
     let mut next_tick = Instant::now();
     loop {
-        // Pump Wayland without blocking; the joypad drives the pace.
-        if let Some(guard) = conn.prepare_read() {
-            if let Err(err) = guard.read() {
-                if !would_block(&err) {
-                    eprintln!("gameshell-ime: wayland read failed: {err:?}");
-                    break;
+        if demo {
+            // The demo script drives the pace; pump Wayland alongside it.
+            if Instant::now() >= next_tick {
+                next_tick = Instant::now() + Duration::from_millis(450);
+                let (code, value) = app.demo.next();
+                let actions = app.ime.key(code, value);
+                app.apply(&qh, actions);
+            }
+            if let Some(guard) = conn.prepare_read() {
+                if let Err(err) = guard.read() {
+                    if !would_block(&err) {
+                        eprintln!("gameshell-ime: wayland read failed: {err:?}");
+                        break;
+                    }
                 }
             }
-        }
-        if let Err(err) = event_queue.dispatch_pending(&mut app) {
-            eprintln!("gameshell-ime: wayland dispatch failed: {err:?}");
-            break;
-        }
-
-        let mut actions: Vec<Action> = Vec::new();
-        if let Some(file) = src.as_mut() {
-            let mut pfd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            if unsafe { libc::poll(&mut pfd, 1, 30) } < 0 {
-                // The device went away; let systemd restart us.
+            if let Err(err) = event_queue.dispatch_pending(&mut app) {
+                eprintln!("gameshell-ime: wayland dispatch failed: {err:?}");
                 break;
             }
-            if pfd.revents & libc::POLLIN != 0 {
-                if let Some((code, value)) = read_key(file) {
-                    actions = app.ime.key(code, value);
-                }
-            }
-        } else if Instant::now() >= next_tick {
-            next_tick = Instant::now() + Duration::from_millis(450);
-            let (code, value) = app.demo.next();
-            actions = app.ime.key(code, value);
-        } else {
+            conn.flush().ok();
             std::thread::sleep(Duration::from_millis(10));
-        }
-
-        for action in actions {
-            match action {
-                Action::Grab if src.is_some() => {
-                    eprintln!("gameshell-ime: on");
-                    set_grab(src.as_ref().unwrap(), true);
-                }
-                Action::Ungrab if src.is_some() => {
-                    eprintln!("gameshell-ime: off");
-                    set_grab(src.as_ref().unwrap(), false);
-                }
-                Action::Grab | Action::Ungrab => {}
-                Action::Show => app.show(&qh),
-                Action::Hide => app.layer = None,
-                Action::Inject(Inject::Char(ch)) => {
-                    if demo {
-                        eprint!("{ch}");
-                    }
-                    app.keyboard.char(ch);
-                }
-                Action::Inject(Inject::Backspace) => {
-                    if demo {
-                        eprint!("\u{8}");
-                    }
-                    app.keyboard.backspace();
-                }
-                Action::Inject(Inject::Space) => {
-                    if demo {
-                        eprint!(" ");
-                    }
-                    app.keyboard.space();
-                }
-                Action::Redraw => app.request_draw(&qh),
+        } else {
+            // Keys, focus changes and frames all arrive as Wayland events.
+            if let Err(err) = event_queue.blocking_dispatch(&mut app) {
+                eprintln!("gameshell-ime: wayland dispatch failed: {err:?}");
+                break;
             }
         }
-        conn.flush().ok();
+        if app.exiting {
+            break;
+        }
     }
 }
 
@@ -184,15 +150,60 @@ struct App {
     registry_state: RegistryState,
     output_state: OutputState,
     ime: Ime,
-    keyboard: uinput::Keyboard,
+    im: ZwpInputMethodV2,
+    im_keyboard: Option<ZwpInputMethodKeyboardGrabV2>,
+    done_serial: u32,
     demo: Demo,
+    echo: bool,
     atlas: font::Atlas,
     layer: Option<LayerSurface>,
     dirty: bool,
     frame_pending: bool,
+    exiting: bool,
 }
 
 impl App {
+    /// Turn the state machine's actions into protocol requests.
+    fn apply(&mut self, qh: &QueueHandle<App>, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Grab if self.im_keyboard.is_none() => {
+                    eprintln!("gameshell-ime: on");
+                    self.im_keyboard = Some(self.im.grab_keyboard(qh, ()));
+                }
+                Action::Ungrab => {
+                    eprintln!("gameshell-ime: off");
+                    self.im_keyboard = None;
+                }
+                Action::Grab => {}
+                Action::Show => self.show(qh),
+                Action::Hide => self.layer = None,
+                Action::Inject(Inject::Char(ch)) => {
+                    if self.echo {
+                        eprint!("{ch}");
+                    }
+                    self.im.commit_string(ch.to_string());
+                    self.im.commit(self.done_serial);
+                }
+                Action::Inject(Inject::Backspace) => {
+                    if self.echo {
+                        eprint!("\u{8}");
+                    }
+                    self.im.delete_surrounding_text(1, 0);
+                    self.im.commit(self.done_serial);
+                }
+                Action::Inject(Inject::Space) => {
+                    if self.echo {
+                        eprint!(" ");
+                    }
+                    self.im.commit_string(" ".to_string());
+                    self.im.commit(self.done_serial);
+                }
+                Action::Redraw => self.request_draw(qh),
+            }
+        }
+    }
+
     fn show(&mut self, qh: &QueueHandle<App>) {
         if self.layer.is_some() {
             return;
@@ -247,6 +258,85 @@ impl App {
         match buffer.attach_to(layer.wl_surface()) {
             Ok(()) => layer.commit(),
             Err(err) => eprintln!("gameshell-ime: attaching the buffer failed: {err:?}"),
+        }
+    }
+}
+
+impl Dispatch<ZwpInputMethodManagerV2, ()> for App {
+    fn event(
+        _state: &mut App,
+        _proxy: &ZwpInputMethodManagerV2,
+        _event: im_manager::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<App>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for App {
+    fn event(
+        _state: &mut App,
+        _proxy: &wl_seat::WlSeat,
+        _event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<App>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpInputMethodV2, ()> for App {
+    fn event(
+        state: &mut App,
+        _proxy: &ZwpInputMethodV2,
+        event: im::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<App>,
+    ) {
+        match event {
+            // A text input took focus: switch the IME on and grab the keyboard.
+            im::Event::Activate => {
+                let actions = state.ime.activate();
+                if !actions.is_empty() {
+                    state.apply(qh, actions);
+                }
+            }
+            // The text input went away: release the keyboard and hide.
+            im::Event::Deactivate => {
+                let actions = state.ime.deactivate();
+                if !actions.is_empty() {
+                    state.apply(qh, actions);
+                }
+            }
+            im::Event::Done => state.done_serial += 1,
+            im::Event::Unavailable => {
+                eprintln!("gameshell-ime: the compositor dropped the input method");
+                state.exiting = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
+    fn event(
+        state: &mut App,
+        _proxy: &ZwpInputMethodKeyboardGrabV2,
+        event: im_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<App>,
+    ) {
+        if let im_keyboard::Event::Key { key, state: key_state, .. } = event {
+            // The protocol carries no repeat state; repeats arrive as fresh presses.
+            let value = match key_state {
+                WEnum::Value(wl_keyboard::KeyState::Released) => 0,
+                _ => 1,
+            };
+            let actions = state.ime.key(key as u16, value);
+            state.apply(qh, actions);
         }
     }
 }
@@ -428,74 +518,6 @@ fn demo_script() -> Vec<(u16, i32)> {
     script
 }
 
-fn open_device(name: &str) -> File {
-    let mut warned = false;
-    loop {
-        if let Some(path) = find_device(name) {
-            match File::open(&path) {
-                Ok(file) => {
-                    eprintln!("gameshell-ime: reading {path:?}");
-                    return file;
-                }
-                Err(err) => eprintln!("gameshell-ime: opening {path:?}: {err}; retrying"),
-            }
-        }
-        if !warned {
-            eprintln!("gameshell-ime: waiting for the '{name}' keyboard...");
-            warned = true;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
-fn find_device(name: &str) -> Option<PathBuf> {
-    let mut paths: Vec<PathBuf> = fs::read_dir("/dev/input")
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|file| file.to_str())
-                .is_some_and(|file| file.starts_with("event"))
-        })
-        .collect();
-    paths.sort();
-    paths
-        .into_iter()
-        .find(|path| device_name(path).as_deref() == Some(name))
-}
-
-fn device_name(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut buf = [0u8; 256];
-    let ret = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGNAME, buf.as_mut_ptr() as usize) };
-    if ret < 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
-    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
-}
-
-fn set_grab(file: &File, grab: bool) {
-    let ret = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB, grab as usize) };
-    if ret < 0 {
-        eprintln!(
-            "gameshell-ime: EVIOCGRAB({grab}): {}",
-            std::io::Error::last_os_error()
-        );
-    }
-}
-
-fn read_key(file: &mut File) -> Option<(u16, i32)> {
-    let mut buf = [0u8; size_of::<libc::input_event>()];
-    if let Err(err) = file.read_exact(&mut buf) {
-        eprintln!("gameshell-ime: reading the keyboard device: {err}");
-        std::process::exit(1);
-    }
-    let ev: libc::input_event = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
-    (ev.type_ == EV_KEY).then_some((ev.code, ev.value))
-}
-
 fn would_block(err: &wayland_client::backend::WaylandError) -> bool {
     matches!(
         err,
@@ -504,8 +526,30 @@ fn would_block(err: &wayland_client::backend::WaylandError) -> bool {
     )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The demo script must type its intended text through the state machine.
+    #[test]
+    fn the_demo_script_types_text() {
+        let mut ime = Ime::new();
+        let mut typed = String::new();
+        for (code, value) in demo_script() {
+            for action in ime.key(code, value) {
+                match action {
+                    Action::Inject(Inject::Char(ch)) => typed.push(ch),
+                    Action::Inject(Inject::Space) => typed.push(' '),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(typed, "abhi 80");
+    }
+}
+
 /// Render a representative frame to a PPM file; a debug aid that needs
-/// neither the joypad device nor a compositor.
+/// neither a compositor nor a joypad.
 fn dump_frame(path: &str, atlas: &font::Atlas) {
     let mut ime = Ime::new();
     let tap = |ime: &mut Ime, code: u16| {

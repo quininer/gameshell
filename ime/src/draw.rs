@@ -71,10 +71,11 @@ fn glyph(px: &mut [u32], width: u32, height: u32, ch: char, x: u32, y: u32, fg: 
     if !(0x20..0x7f).contains(&(ch as u32)) {
         return;
     }
+    let Some(src) = atlas.glyph(ch) else {
+        return;
+    };
     let cell_w = atlas.cell_w as usize;
     let cell_h = atlas.cell_h as usize;
-    let area = cell_w * cell_h;
-    let src = &atlas.alpha[ch as usize * area..][..area];
     for row in 0..cell_h {
         for col in 0..cell_w {
             let alpha = src[row * cell_w + col];

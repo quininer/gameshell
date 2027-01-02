@@ -1,9 +1,10 @@
 //! The input method state machine: pure logic, no I/O. The shell in
-//! `main.rs` turns the returned actions into device grabs, uinput key
-//! injection and redraws.
+//! `main.rs` turns the returned actions into input-method-v2 keyboard
+//! grabs, committed text and redraws.
 //!
 //! Input arrives as the KEY_* codes that rg35xxsp-keymap forwards from
-//! the built-in gamepad (see `keymap.rs`): the D-pad becomes the four
+//! the built-in gamepad (see `keymap.rs`) and the compositor delivers
+//! through the input method keyboard grab: the D-pad becomes the four
 //! letter keys, L2/R2 the selector, and Ctrl+Shift (L1+R1) the toggle.
 
 /// The forwarded KEY_* codes, with the physical button in comments.
@@ -78,6 +79,26 @@ impl Ime {
             r1_held: false,
             combo_ready: true,
         }
+    }
+
+    /// The compositor activated the input method (a text input took
+    /// focus): switch it on unless it is already on.
+    pub fn activate(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        if !self.active {
+            self.toggle(&mut out);
+        }
+        out
+    }
+
+    /// The compositor deactivated the input method (the text input lost
+    /// focus): switch it off unless it is already off.
+    pub fn deactivate(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.active {
+            self.toggle(&mut out);
+        }
+        out
     }
 
     pub fn view(&self) -> View<'_> {
@@ -393,5 +414,18 @@ mod tests {
         assert!(ime.key(key::UP, 1).is_empty());
         assert!(ime.key(key::A, 1).is_empty());
         assert!(ime.key(key::SELECT, 1).is_empty());
+    }
+
+    #[test]
+    fn the_compositor_triggers_the_ime() {
+        let mut ime = Ime::new();
+        assert_eq!(ime.activate(), vec![Action::Grab, Action::Show]);
+        assert!(ime.activate().is_empty());
+        assert_eq!(ime.deactivate(), vec![Action::Ungrab, Action::Hide]);
+        assert!(ime.deactivate().is_empty());
+        // The Ctrl+Shift gesture still toggles while grabbed.
+        ime.activate();
+        ime.key(key::L1, 1);
+        assert_eq!(ime.key(key::R1, 1), vec![Action::Ungrab, Action::Hide]);
     }
 }
