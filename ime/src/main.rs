@@ -140,8 +140,14 @@ fn main() {
 
         for action in actions {
             match action {
-                Action::Grab if src.is_some() => set_grab(src.as_ref().unwrap(), true),
-                Action::Ungrab if src.is_some() => set_grab(src.as_ref().unwrap(), false),
+                Action::Grab if src.is_some() => {
+                    eprintln!("gameshell-ime: on");
+                    set_grab(src.as_ref().unwrap(), true);
+                }
+                Action::Ungrab if src.is_some() => {
+                    eprintln!("gameshell-ime: off");
+                    set_grab(src.as_ref().unwrap(), false);
+                }
                 Action::Grab | Action::Ungrab => {}
                 Action::Show => app.show(&qh),
                 Action::Hide => app.layer = None,
@@ -228,6 +234,7 @@ impl App {
         let Ok((buffer, canvas)) =
             self.pool.create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
         else {
+            eprintln!("gameshell-ime: creating the shm buffer failed");
             return;
         };
         {
@@ -237,8 +244,9 @@ impl App {
             draw::render(&self.ime.view(), &self.atlas, pixels);
         }
         layer.wl_surface().damage_buffer(0, 0, width as i32, height as i32);
-        if buffer.attach_to(layer.wl_surface()).is_ok() {
-            layer.commit();
+        match buffer.attach_to(layer.wl_surface()) {
+            Ok(()) => layer.commit(),
+            Err(err) => eprintln!("gameshell-ime: attaching the buffer failed: {err:?}"),
         }
     }
 }
@@ -424,8 +432,13 @@ fn open_device(name: &str) -> File {
     let mut warned = false;
     loop {
         if let Some(path) = find_device(name) {
-            eprintln!("gameshell-ime: reading {path:?}");
-            return File::open(&path).unwrap_or_else(|err| panic!("opening {path:?}: {err}"));
+            match File::open(&path) {
+                Ok(file) => {
+                    eprintln!("gameshell-ime: reading {path:?}");
+                    return file;
+                }
+                Err(err) => eprintln!("gameshell-ime: opening {path:?}: {err}; retrying"),
+            }
         }
         if !warned {
             eprintln!("gameshell-ime: waiting for the '{name}' keyboard...");
