@@ -19,10 +19,8 @@ pub struct ModeDef {
     pub runs: Vec<Vec<char>>,
 }
 
-// Space leads: the symb mode is where the space key lives now that Y, X
-// and A commit page positions.
-const PUNCTUATION: [char; 21] = [
-    ' ', '.', ',', '!', '?', '\'', '"', '-', '_', '/', '@', ':', ';', '(', ')', '&', '%', '$', '#', '*', '=',
+const PUNCTUATION: [char; 20] = [
+    '.', ',', '!', '?', '\'', '"', '-', '_', '/', '@', ':', ';', '(', ')', '&', '%', '$', '#', '*', '=',
 ];
 
 pub fn modes() -> [ModeDef; 3] {
@@ -103,7 +101,8 @@ fn score(w: &[f64], c1: usize, c2: usize, c3: usize) -> (usize, f64) {
 }
 
 fn digit_runs() -> Vec<Vec<char>> {
-    ["123", "456", "789", "0"].map(|run| run.chars().collect()).to_vec()
+    // The bottom row carries space and tab beside the zero, phone-style.
+    ["123", "456", "789", " 0\t"].map(|run| run.chars().collect()).to_vec()
 }
 
 pub fn page_count(run: &[char]) -> usize {

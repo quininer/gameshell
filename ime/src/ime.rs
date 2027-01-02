@@ -64,7 +64,6 @@ pub enum State {
 
 pub struct PageView<'a> {
     pub chars: &'a [char],
-    pub selected: usize,
     pub no: usize,
     pub total: usize,
 }
@@ -135,7 +134,6 @@ impl Ime {
             let page = crate::layout::page_of(self.cursor);
             PageView {
                 chars: crate::layout::page(run, page),
-                selected: self.cursor - page * crate::layout::PAGE,
                 no: page + 1,
                 total: crate::layout::page_count(run),
             }
@@ -399,13 +397,12 @@ mod tests {
     }
 
     #[test]
-    fn pick_shows_a_page_with_the_middle_letter_selected() {
+    fn pick_shows_the_first_page() {
         let mut ime = Ime::new();
         on(&mut ime);
         assert_eq!(press(&mut ime, key::UP), vec![Action::Redraw]);
         let page = ime.view().page.unwrap();
         assert_eq!(page.chars, &['a', 'b', 'c'][..]);
-        assert_eq!(page.selected, 1);
         assert_eq!((page.no, page.total), (1, 1));
     }
 
@@ -482,6 +479,19 @@ mod tests {
         // deletes its own text.
         let out = press(&mut ime, key::X);
         assert!(out.contains(&Action::Inject(Inject::Backspace)));
+    }
+
+    #[test]
+    fn digits_bottom_row_holds_space_zero_tab() {
+        let mut ime = Ime::new();
+        on(&mut ime);
+        press(&mut ime, key::SELECT); // 123
+        press(&mut ime, key::RIGHT);
+        let page = ime.view().page.unwrap();
+        assert_eq!(page.chars, &[' ', '0', '\t'][..]);
+        press(&mut ime, key::Y);
+        press(&mut ime, key::B);
+        assert_eq!(ime.buffer, &[' ', '0'][..]);
     }
 
     #[test]

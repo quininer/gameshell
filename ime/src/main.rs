@@ -484,15 +484,13 @@ fn demo_script(assume_on: bool) -> Vec<(u16, i32)> {
     tap(&mut script, key::R2); // page two of it
     tap(&mut script, key::B); // 'h'
     tap(&mut script, key::A); // 'i'
-    tap(&mut script, key::SELECT); // symbols mode
-    tap(&mut script, key::SELECT);
-    tap(&mut script, key::Y); // ' '
-    tap(&mut script, key::SELECT);
     tap(&mut script, key::SELECT); // digits mode
+    tap(&mut script, key::RIGHT); // bottom row: space 0 tab
+    tap(&mut script, key::Y); // ' '
     tap(&mut script, key::LEFT); // 789
     tap(&mut script, key::B); // '8'
-    tap(&mut script, key::RIGHT); // 0
-    tap(&mut script, key::Y); // '0'
+    tap(&mut script, key::RIGHT); // bottom row again
+    tap(&mut script, key::B); // '0'
     if !assume_on {
         script.push((key::TOGGLE, 1)); // close the input state
     }

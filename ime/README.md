@@ -20,15 +20,15 @@ losing the text input releases the grab.
 | L2 / R2             | turn the pages of the selected run            |
 | Y / B / A           | commit the 1st / 2nd / 3rd character of the page (L1: uppercase) |
 | X                   | backspace; forwards to the app when the IME has nothing of its own |
-| SELECT              | cycle abc / 123 / symbols (space lives in symbols) |
+| SELECT              | cycle abc / 123 / symbols (space and tab: digits' bottom row) |
 | START               | back to pass-through                          |
 
 ## Layout
 
 Letters form four contiguous runs, one per D-pad direction, cut points
 balanced against arch-wiki letter frequencies; pages hold three
-characters. Digits follow the phone keypad, space lives in the symbols
-mode. `scripts/gen_freq.py` regenerates `src/freq.rs`.
+characters. Digits follow the phone keypad and the bottom row carries
+space, 0 and tab. `scripts/gen_freq.py` regenerates `src/freq.rs`.
 
 ## Build & run
 
