@@ -15,6 +15,7 @@ pub mod key {
     pub const L1: u16 = 29; // KEY_LEFTCTRL   (BTN_TL)
     pub const R1: u16 = 42; // KEY_LEFTSHIFT  (BTN_TR)
     pub const SELECT: u16 = 59; // KEY_F1         (BTN_SELECT)
+    pub const START: u16 = 60; // KEY_F2         (BTN_START)
     pub const L2: u16 = 102; // KEY_HOME       (BTN_TL2)
     pub const UP: u16 = 103;
     pub const LEFT: u16 = 105;
@@ -164,6 +165,8 @@ impl Ime {
             key::X => self.backspace(&mut out),
             key::Y => self.space(&mut out),
             key::SELECT => self.cycle_mode(&mut out),
+            // START is the dedicated off switch: it only ever closes.
+            key::START => out.extend(self.deactivate()),
             _ => {}
         }
         out
@@ -283,6 +286,15 @@ mod tests {
         assert_eq!(ime.key(key::R1, 1), vec![Action::Ungrab, Action::Hide]);
         ime.key(key::R1, 0);
         ime.key(key::L1, 0);
+    }
+
+    #[test]
+    fn start_closes_the_ime() {
+        let mut ime = Ime::new();
+        on(&mut ime);
+        assert_eq!(ime.key(key::START, 1), vec![Action::Ungrab, Action::Hide]);
+        // Once off, START stays quiet.
+        assert!(ime.key(key::START, 1).is_empty());
     }
 
     #[test]

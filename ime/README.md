@@ -24,10 +24,11 @@ to the focused text input.
 | X                   | backspace                                     |
 | Y                   | space                                         |
 | SELECT              | cycle abc / 123 / symbols                     |
+| START               | close the IME (dedicated off switch)          |
 
 The IME switches on when the compositor activates it (a text input
 gains focus) and off when the text input goes away; L1+R1 and a second
-B also switch it off. While it is on it holds the input method keyboard
+B, and START also switch it off. While it is on it holds the input method keyboard
 grab, so the focused application sees no joypad input; confirmed text
 is committed to the focused text input (`commit_string` /
 `delete_surrounding_text`). Applications without a text input
