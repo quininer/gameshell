@@ -3,14 +3,25 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use freedesktop_desktop_entry::DesktopEntry;
 use crate::history::History;
+use crate::icon;
+
+/// What the launcher keeps per application after parsing its desktop file.
+pub struct Loaded {
+    pub id: String,
+    pub name: String,
+    pub letter: String,
+    pub icon_path: Option<PathBuf>,
+    pub argv: Vec<String>,
+    pub cwd: Option<PathBuf>,
+}
 
 /// All launchable entries, ordered by last use; entries that were never used
 /// keep alphabetical order after the used ones.
-pub fn load(history: &History) -> Vec<DesktopEntry> {
+pub fn load(history: &History) -> Vec<Loaded> {
     let locales = freedesktop_desktop_entry::get_languages_from_env();
     // desktop_entries() walks the user directory first, so the first entry
     // for an app id is the one the user installed over the system one.
@@ -34,7 +45,34 @@ pub fn load(history: &History) -> Vec<DesktopEntry> {
         })
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed.into_iter().map(|(_, entry)| entry).collect()
+    keyed
+        .into_iter()
+        .map(|(_, entry)| {
+            let name = entry
+                .name(&locales)
+                .map(|n| n.into_owned())
+                .unwrap_or_default();
+            let letter = name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_default();
+            let icon_path = icon::resolve(entry.icon().unwrap_or_default());
+            let argv = entry.parse_exec().unwrap_or_default();
+            let cwd = entry
+                .path()
+                .filter(|dir| Path::new(dir).is_dir())
+                .map(|dir| Path::new(dir).to_path_buf());
+            Loaded {
+                id: entry.id().to_owned(),
+                name,
+                letter,
+                icon_path,
+                argv,
+                cwd,
+            }
+        })
+        .collect()
 }
 
 fn visible(entry: &DesktopEntry) -> bool {

@@ -5,7 +5,6 @@ mod launch;
 
 slint::include_modules!();
 
-use freedesktop_desktop_entry::DesktopEntry;
 use history::History;
 use slint::{Model, ModelRc, SharedString};
 use std::cell::RefCell;
@@ -23,15 +22,108 @@ use std::time::{Duration, Instant};
 /// side of the selection; icons outside that window are dropped again.
 const ICON_MARGIN: usize = 4;
 
+/// Many small strings kept in one buffer. `ends` holds the end offset of
+/// each string; the start of string i is the end of string i-1, so only one
+/// u32 per string is stored.
+#[derive(Default)]
+struct Strings {
+    blob: String,
+    ends: Vec<u32>,
+}
+
+impl Strings {
+    fn push(&mut self, text: &str) {
+        self.blob.push_str(text);
+        self.ends.push(self.blob.len() as u32);
+    }
+
+    fn get(&self, index: usize) -> &str {
+        let start = index.checked_sub(1).map_or(0, |i| self.ends[i] as usize);
+        &self.blob[start..self.ends[index] as usize]
+    }
+
+    /// Move the string at `index` to the front by rebuilding the blob.
+    fn move_to_front(&mut self, index: usize) {
+        let order = std::iter::once(index)
+            .chain((0..self.ends.len()).filter(|i| *i != index));
+        let blob = std::mem::take(&mut self.blob);
+        let ends = std::mem::take(&mut self.ends);
+        for i in order {
+            let from = i.checked_sub(1).map_or(0, |i| ends[i] as usize);
+            self.blob.push_str(&blob[from..ends[i] as usize]);
+            self.ends.push(self.blob.len() as u32);
+        }
+    }
+}
+
+/// Every argument of every app in one buffer. `ends` holds the end offset of
+/// each argument; `start` gives, per app, the index of its first argument.
+#[derive(Default)]
+struct Argv {
+    blob: String,
+    ends: Vec<u32>,
+    start: Vec<usize>,
+}
+
+impl Argv {
+    fn push(&mut self, args: &[String]) {
+        self.start.push(self.ends.len());
+        for arg in args {
+            self.blob.push_str(arg);
+            self.ends.push(self.blob.len() as u32);
+        }
+    }
+
+    fn get(&self, index: usize) -> Vec<&str> {
+        let from = self.start[index];
+        let to = self.start.get(index + 1).copied().unwrap_or(self.ends.len());
+        let mut previous = 0;
+        self.ends[from..to]
+            .iter()
+            .map(|end| {
+                let slice = &self.blob[previous..*end as usize];
+                previous = *end as usize;
+                slice
+            })
+            .collect()
+    }
+
+    /// Move the app at `index` to the front by rebuilding the blob.
+    fn move_to_front(&mut self, index: usize) {
+        let order = std::iter::once(index)
+            .chain((0..self.start.len()).filter(|i| *i != index));
+        let blob = std::mem::take(&mut self.blob);
+        let ends = std::mem::take(&mut self.ends);
+        let starts = std::mem::take(&mut self.start);
+        for i in order {
+            self.start.push(self.ends.len());
+            let from = starts[i];
+            let to = starts.get(i + 1).copied().unwrap_or(ends.len());
+            for p in from..to {
+                let begin = p.checked_sub(1).map_or(0, |p| ends[p] as usize);
+                self.blob.push_str(&blob[begin..ends[p] as usize]);
+                self.ends.push(self.blob.len() as u32);
+            }
+        }
+    }
+}
+
 /// What the launcher knows about the applications, plus the selection.
+/// Stored as structure of arrays: every column is index-aligned.
 struct Session {
-    apps: Vec<AppInfo>,
+    kinds: Vec<Option<Builtin>>,
+    ids: Strings,
+    names: Vec<SharedString>,
+    letters: Vec<SharedString>,
+    icons: Vec<Option<PathBuf>>,
+    argvs: Argv,
+    cwds: Vec<Option<PathBuf>>,
     history: History,
     selected: usize,
 }
 
 /// Applications implemented by the launcher itself; they need no .desktop file.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Builtin {
     Clock,
 }
@@ -44,52 +136,52 @@ impl Builtin {
     }
 }
 
-#[derive(Clone)]
-enum AppKind {
-    Builtin(Builtin),
-    Desktop(DesktopEntry),
-}
-
-struct AppInfo {
-    kind: AppKind,
-    name: SharedString,
-    letter: SharedString,
-    icon_path: Option<PathBuf>,
-}
-
 impl Session {
     fn new() -> Self {
         let history = History::load();
-        let entries = desktop::load(&history);
-        eprintln!("gameshell: {} applications", entries.len());
-        let locales = freedesktop_desktop_entry::get_languages_from_env();
+        let loaded = desktop::load(&history);
+        eprintln!("gameshell: {} applications", loaded.len());
         // Built-in applications occupy their default place at the front.
-        let mut apps = vec![AppInfo {
-            kind: AppKind::Builtin(Builtin::Clock),
-            name: "Clock".into(),
-            letter: "C".into(),
-            icon_path: None,
-        }];
-        apps.extend(entries.into_iter().map(|entry| {
-            let name = entry.name(&locales).map(|n| n.into_owned()).unwrap_or_default();
-            let letter = name
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().collect::<String>())
-                .unwrap_or_default();
-            let icon_path = icon::resolve(entry.icon().unwrap_or_default());
-            AppInfo {
-                kind: AppKind::Desktop(entry),
-                name: name.into(),
-                letter: letter.into(),
-                icon_path,
-            }
-        }));
-        Session {
-            apps,
+        let mut session = Session {
+            kinds: vec![Some(Builtin::Clock)],
+            ids: Strings::default(),
+            names: vec!["Clock".into()],
+            letters: vec!["C".into()],
+            icons: vec![None],
+            argvs: Argv::default(),
+            cwds: vec![None],
             history,
             selected: 0,
+        };
+        // The built-in clock has no argv; keep the columns aligned.
+        session.argvs.push(&[]);
+        for entry in loaded {
+            session.kinds.push(None);
+            session.ids.push(&entry.id);
+            session.names.push(entry.name.into());
+            session.letters.push(entry.letter.into());
+            session.icons.push(entry.icon_path);
+            session.argvs.push(&entry.argv);
+            session.cwds.push(entry.cwd);
         }
+        session
+    }
+
+    /// Move the app at `index` to the front of every column.
+    fn move_to_front(&mut self, index: usize) {
+        macro_rules! front {
+            ($column:expr) => {{
+                let item = $column.remove(index);
+                $column.insert(0, item);
+            }};
+        }
+        front!(self.kinds);
+        self.ids.move_to_front(index);
+        front!(self.names);
+        front!(self.letters);
+        front!(self.icons);
+        self.argvs.move_to_front(index);
+        front!(self.cwds);
     }
 }
 
@@ -442,7 +534,7 @@ fn wire(
             let mut session = session.borrow_mut();
             let index = usize::try_from(index)
                 .unwrap_or(0)
-                .min(session.apps.len().saturating_sub(1));
+                .min(session.names.len().saturating_sub(1));
             if index == session.selected {
                 return;
             }
@@ -465,19 +557,15 @@ fn wire(
             let Some(ui) = ui_weak.upgrade() else { return };
             let session = session.borrow();
             let on_builtin = session
-                .apps
+                .kinds
                 .get(session.selected)
-                .is_some_and(|app| matches!(app.kind, AppKind::Builtin(_)));
+                .is_some_and(Option::is_some);
             if !on_builtin {
                 drop(session);
                 ui.invoke_quit();
                 return;
             }
-            let Some(pos) = session
-                .apps
-                .iter()
-                .position(|app| matches!(app.kind, AppKind::Desktop(_)))
-            else {
+            let Some(pos) = session.kinds.iter().position(Option::is_none) else {
                 return;
             };
             drop(session);
@@ -490,9 +578,9 @@ fn wire(
             let Some(ui) = ui_weak.upgrade() else { return };
             let session = session.borrow();
             let Some(pos) = session
-                .apps
+                .kinds
                 .iter()
-                .position(|app| matches!(app.kind, AppKind::Builtin(Builtin::Clock)))
+                .position(|kind| *kind == Some(Builtin::Clock))
             else {
                 return;
             };
@@ -513,20 +601,20 @@ fn wire(
         ui.on_launch(move |index| {
             let index = usize::try_from(index).unwrap_or(0);
             let mut session = session.borrow_mut();
-            let Some(AppKind::Desktop(entry)) =
-                session.apps.get(index).map(|app| app.kind.clone())
-            else {
+            let argv = session.argvs.get(index);
+            if argv.is_empty() {
                 // Built-in applications have nothing to start.
                 return;
-            };
-            if let Err(error) = launch::launch(&entry) {
-                eprintln!("gameshell: failed to launch {}: {error}", entry.id());
+            }
+            let id = session.ids.get(index).to_owned();
+            let cwd = session.cwds[index].clone();
+            if let Err(error) = launch::launch(&argv, cwd.as_deref()) {
+                eprintln!("gameshell: failed to launch {id}: {error}");
                 return;
             }
-            session.history.record(entry.id());
+            session.history.record(&id);
             // The just used app moves to the front and becomes the selection.
-            let app = session.apps.remove(index);
-            session.apps.insert(0, app);
+            session.move_to_front(index);
             session.selected = 0;
             let Some(ui) = ui_weak.upgrade() else {
                 return;
@@ -553,7 +641,7 @@ fn icon_window(selected: usize, count: usize) -> (usize, usize) {
 static ICON_GEN: AtomicU32 = AtomicU32::new(0);
 
 fn load_window(ui: &Main, session: &Session) {
-    let (first, last) = icon_window(session.selected, session.apps.len());
+    let (first, last) = icon_window(session.selected, session.names.len());
     let mut apps = rows(&ui.get_apps());
     let mut dropped = false;
     let mut missing = Vec::new();
@@ -563,7 +651,7 @@ fn load_window(ui: &Main, session: &Session) {
                 app.icon = slint::Image::default();
                 dropped = true;
             }
-        } else if session.apps[index].icon_path.is_some()
+        } else if session.icons[index].is_some()
             && app.icon == slint::Image::default()
         {
             missing.push(index);
@@ -577,7 +665,7 @@ fn load_window(ui: &Main, session: &Session) {
     }
     let work: Vec<(usize, PathBuf)> = missing
         .into_iter()
-        .map(|index| (index, session.apps[index].icon_path.clone().unwrap()))
+        .map(|index| (index, session.icons[index].clone().unwrap()))
         .collect();
     let ui_weak = ui.as_weak();
     let gen = ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -632,17 +720,16 @@ fn rows(model: &ModelRc<App>) -> Vec<App> {
 }
 
 fn build_model(session: &Session) -> ModelRc<App> {
-    let apps: Vec<App> = session
-        .apps
-        .iter()
-        .map(|app| App {
-            name: app.name.clone(),
-            letter: app.letter.clone(),
-            has_icon: app.icon_path.is_some(),
-            builtin: match &app.kind {
-                AppKind::Builtin(builtin) => builtin.id().into(),
-                AppKind::Desktop(_) => "".into(),
-            },
+    let apps: Vec<App> = (0..session.names.len())
+        .map(|index| App {
+            name: session.names[index].clone(),
+            letter: session.letters[index].clone(),
+            has_icon: session.icons[index].is_some(),
+            builtin: session
+                .kinds[index]
+                .map(|builtin| builtin.id())
+                .unwrap_or("")
+                .into(),
             icon: slint::Image::default(),
         })
         .collect();
@@ -713,12 +800,11 @@ mod tests {
 
     /// The synchronous counterpart of `load_window`, for deterministic tests.
     fn load_window_sync(ui: &Main, session: &Session, selected: usize) {
-        let (first, last) = icon_window(selected, session.apps.len());
+        let (first, last) = icon_window(selected, session.names.len());
         let loaded: Vec<(usize, icon::Raster)> = (first..=last)
             .filter_map(|index| {
                 session
-                    .apps[index]
-                    .icon_path
+                    .icons[index]
                     .as_ref()
                     .and_then(|path| icon::load(path).map(|raster| (index, raster)))
             })
