@@ -219,6 +219,7 @@ struct StatusMonitor {
     battery: slint::Timer,
     volume_pid: Arc<AtomicU32>,
     volume_running: Arc<AtomicBool>,
+    shake: Rc<RefCell<slint::Timer>>,
     wifi_pid: Arc<AtomicU32>,
     wifi_running: Arc<AtomicBool>,
 }
@@ -231,6 +232,7 @@ impl StatusMonitor {
             battery: slint::Timer::default(),
             volume_pid: Arc::new(AtomicU32::new(0)),
             volume_running: Arc::new(AtomicBool::new(false)),
+            shake: Rc::new(RefCell::new(slint::Timer::default())),
             wifi_pid: Arc::new(AtomicU32::new(0)),
             wifi_running: Arc::new(AtomicBool::new(false)),
         }
@@ -265,6 +267,29 @@ impl StatusMonitor {
 
     fn resume(&self) {
         self.start();
+    }
+
+    /// Wobble the selected tile while the launched app takes focus.
+    fn start_shake(&self) {
+        if self.ui.upgrade().is_none() {
+            return;
+        }
+        let weak = self.ui.clone();
+        self.shake.borrow_mut().start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(120),
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                ui.set_shake(!ui.get_shake());
+            },
+        );
+    }
+
+    fn stop_shake(&self) {
+        self.shake.borrow_mut().stop();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_shake(false);
+        }
     }
 
     /// Refresh the clock now and arm the next minute-boundary tick.
@@ -592,12 +617,15 @@ fn wire(
         let (ui_weak, monitor) = (ui_weak.clone(), monitor.clone());
         ui.on_window_lost(move || {
             monitor.borrow().pause();
+            monitor.borrow().stop_shake();
             let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_launching(false);
             free_icons(&ui);
         });
     }
     {
-        let (session, ui_weak) = (session.clone(), ui_weak.clone());
+        let (session, ui_weak, monitor) =
+            (session.clone(), ui_weak.clone(), monitor.clone());
         ui.on_launch(move |index| {
             let index = usize::try_from(index).unwrap_or(0);
             let mut session = session.borrow_mut();
@@ -620,6 +648,8 @@ fn wire(
                 return;
             };
             ui.set_selected(0);
+            ui.set_launching(true);
+            monitor.borrow().start_shake();
             ui.set_apps(build_model(&session));
             load_window(&ui, &session);
         });
