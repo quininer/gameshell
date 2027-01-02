@@ -81,7 +81,7 @@ impl Argv {
     fn get(&self, index: usize) -> Vec<&str> {
         let from = self.start[index];
         let to = self.start.get(index + 1).copied().unwrap_or(self.ends.len());
-        let mut previous = 0;
+        let mut previous = from.checked_sub(1).map_or(0, |p| self.ends[p] as usize);
         self.ends[from..to]
             .iter()
             .map(|end| {
@@ -847,6 +847,21 @@ mod tests {
     use super::*;
     use slint::platform::{Key, WindowEvent};
     use std::time::Duration;
+
+    #[test]
+    fn argv_blob_slices_each_app_its_own_arguments() {
+        let mut argv = Argv::default();
+        argv.push(&["alpha".to_string(), "one".to_string()]);
+        argv.push(&["beta".to_string()]);
+        argv.push(&["gamma".to_string(), "two".to_string()]);
+        assert_eq!(argv.get(0), vec!["alpha", "one"]);
+        assert_eq!(argv.get(1), vec!["beta"]);
+        assert_eq!(argv.get(2), vec!["gamma", "two"]);
+        argv.move_to_front(2);
+        assert_eq!(argv.get(0), vec!["gamma", "two"]);
+        assert_eq!(argv.get(1), vec!["alpha", "one"]);
+        assert_eq!(argv.get(2), vec!["beta"]);
+    }
 
     #[test]
     fn snapshot() {
