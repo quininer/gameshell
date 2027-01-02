@@ -170,12 +170,12 @@ impl App {
                         eprintln!("gameshell-ime: no passthrough device; staying out of the way");
                     }
                 }
+                Action::Grab => {}
                 Action::Ungrab => {
                     eprintln!("gameshell-ime: off");
                     self.im_keyboard = None;
                 }
-                Action::Grab => {}
-                // An idle key: drop the grab so the event written to the
+                // A pass-through key: drop the grab so the event written to the
                 // passthrough device reaches the focused surface, then take
                 // the grab back.
                 Action::Forward(code, value) => {
@@ -222,7 +222,7 @@ impl App {
             let pixels: &mut [u32] = unsafe {
                 std::slice::from_raw_parts_mut(canvas.as_mut_ptr().cast(), canvas.len() / 4)
             };
-            if self.ime.open() {
+            if self.ime.processing() {
                 draw::render(&self.ime.view(), &self.atlas, pixels);
             } else {
                 // The compositor keeps the popup surface mapped while a text
@@ -274,8 +274,8 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
         qh: &QueueHandle<App>,
     ) {
         match event {
-            // A text input took focus: take the keyboard over, transparent
-            // until the user opens the input state with L1+R1.
+            // Focus drives the takeover: pass-through while focused, nothing
+            // at all without one; L1+R1 switches to processing.
             im::Event::Activate => {
                 eprintln!("gameshell-ime: activate");
                 let actions = state.ime.activate();
@@ -283,8 +283,6 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                     state.apply(conn, qh, actions);
                 }
             }
-            // The text input went away: release the keyboard and hide, so the
-            // grab does not swallow input aimed at something else.
             im::Event::Deactivate => {
                 eprintln!("gameshell-ime: deactivate");
                 let actions = state.ime.deactivate();
@@ -476,7 +474,7 @@ fn demo_script(assume_on: bool) -> Vec<(u16, i32)> {
         script.push((code, 0));
     }
     let mut script = Vec::new();
-    script.push((key::ACTIVATE, 1)); // take the keyboard over, transparent
+    script.push((key::ACTIVATE, 1)); // take the keyboard over, pass-through
     if !assume_on {
         script.push((key::TOGGLE, 1)); // open the input state
     }
@@ -505,12 +503,12 @@ fn demo_script(assume_on: bool) -> Vec<(u16, i32)> {
 }
 
 /// The keys the forwarder maps, which the IME may hand back to the
-/// application while it holds the grab but stays idle.
+/// application while it holds the grab but processes nothing.
 const FORWARD_KEYS: [u16; 15] = [
     1, 14, 28, 29, 42, 57, 59, 60, 102, 103, 105, 106, 107, 108, 125,
 ];
 
-/// A uinput virtual keyboard the IME writes idle keys into: with the grab
+/// A uinput virtual keyboard the IME writes pass-through keys into: with the grab
 /// dropped for the duration of the write, the focused surface receives them.
 struct Passthrough {
     writer: std::fs::File,
