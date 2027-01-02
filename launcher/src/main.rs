@@ -6,7 +6,7 @@ mod launch;
 /// Minimum time the launch wobble stays visible even if the app grabs focus
 /// immediately, so fast-starting apps still show it.
 const SHAKE_MIN: Duration = Duration::from_millis(500);
-/// Wobble frequency of the launch animation, in hertz.
+/// Hops per second of the launch bounce.
 const WOBBLE_HZ: f32 = 2.2;
 const TAU: f32 = std::f32::consts::TAU;
 
@@ -319,7 +319,8 @@ impl StatusMonitor {
                 }
                 let elapsed = at.borrow().map(|t| t.elapsed()).unwrap_or_default();
                 let phase = elapsed.as_secs_f32() * TAU * WOBBLE_HZ;
-                ui.set_wobble(phase.sin());
+                // |sin| bounces off zero like a ball on the ground.
+                ui.set_wobble((phase * 0.5).sin().abs());
             },
         );
     }
