@@ -739,6 +739,10 @@ fn wire(
         ui.on_launch(move |index| {
             let index = usize::try_from(index).unwrap_or(0);
             let mut session = session.borrow_mut();
+            if index >= session.names.len() {
+                // Stale selection from the UI; nothing to start.
+                return;
+            }
             let argv = session.argvs.get(index);
             if argv.is_empty() {
                 // Built-in applications have nothing to start.
@@ -904,6 +908,34 @@ mod tests {
         assert_eq!(argv.get(0), vec!["gamma", "two"]);
         assert_eq!(argv.get(1), vec!["alpha", "one"]);
         assert_eq!(argv.get(2), vec!["beta"]);
+    }
+
+    #[test]
+    fn selecting_the_last_app_survives() {
+        use i_slint_backend_testing::testing_backend::{
+            TestingBackend, TestingBackendOptions,
+        };
+        slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        })))
+        .expect("set platform");
+
+        // Keep the usage history out of the snapshot regardless of the machine.
+        std::env::set_var("XDG_STATE_HOME", "/nonexistent-gameshell-state");
+        let session = Rc::new(RefCell::new(Session::new()));
+        let ui = Main::new().expect("create ui");
+        ui.set_apps(build_model(&session.borrow()));
+        let monitor = Rc::new(RefCell::new(StatusMonitor::new(&ui)));
+        wire(&ui, &session, &monitor);
+        ui.show().expect("show");
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let count = session.borrow().names.len();
+        ui.invoke_select((count - 1) as i32);
+        // A stale selection index must not panic the launch path.
+        ui.invoke_launch(count as i32);
     }
 
     #[test]
