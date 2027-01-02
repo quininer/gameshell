@@ -67,9 +67,11 @@ read-only and the font borrows that mapping — no private copy of a
 multi-megabyte face — while glyphs are rasterised on first use and
 cached, so only the characters actually drawn occupy memory. No font
 files are embedded and the build needs no font package. The floating
-box is a wlr-layer-shell
-surface (niri: bottom centre, no keyboard focus) drawn in software
-through `wl_shm`; the whole process stays around 7 MB RSS (measured
+box is a `zwp_input_popup_surface_v2`: the compositor places it at the
+text input and reveals it exactly while the input method is active, so
+it follows the input and disappears on its own when the input loses
+focus. It is drawn in software through `wl_shm`; the whole process stays
+around 7 MB RSS (measured
 idle on the dev machine, of which ~3 MB is shared library pages; the
 private set is ~3.4 MB Pss).
 

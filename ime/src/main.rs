@@ -4,8 +4,9 @@
 //! activates it when a text input takes focus, the KEY_* codes that
 //! rg35xxsp-keymap forwards from the built-in gamepad arrive through
 //! the input method keyboard grab, the confirmed text is committed to
-//! the focused text input, and the floating box is drawn as a
-//! wlr-layer-shell surface (software rendered through wl_shm).
+//! the focused text input, and the floating box is an input popup
+//! surface the compositor places at the text input and shows exactly
+//! while the input method is active (software rendered through wl_shm).
 
 mod draw;
 mod font;
@@ -20,17 +21,10 @@ use std::{
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
+    delegate_compositor, delegate_output, delegate_registry, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
-    shell::{
-        wlr_layer::{
-            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
-            LayerSurfaceConfigure,
-        },
-        WaylandSurface,
-    },
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use wayland_client::{
@@ -42,11 +36,10 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2::{self as im_keyboard, ZwpInputMethodKeyboardGrabV2},
     zwp_input_method_manager_v2::{self as im_manager, ZwpInputMethodManagerV2},
     zwp_input_method_v2::{self as im, ZwpInputMethodV2},
+    zwp_input_popup_surface_v2::{self as im_popup, ZwpInputPopupSurfaceV2},
 };
 
 use ime::{key, Action, Ime, Inject};
-
-const MARGIN_BOTTOM: i32 = 12;
 
 fn main() {
     let mut demo = false;
@@ -71,7 +64,6 @@ fn main() {
         registry_queue_init(&conn).expect("gameshell-ime: wayland registry");
     let qh = event_queue.handle();
     let compositor = CompositorState::bind(&globals, &qh).expect("gameshell-ime: wl_compositor");
-    let layer_shell = LayerShell::bind(&globals, &qh).expect("gameshell-ime: layer-shell");
     let shm = Shm::bind(&globals, &qh).expect("gameshell-ime: wl_shm");
     let registry_state = RegistryState::new(&globals);
     let output_state = OutputState::new(&globals, &qh);
@@ -81,13 +73,15 @@ fn main() {
         .bind(&qh, 1..=1, ())
         .expect("gameshell-ime: zwp_input_method_manager_v2 (the compositor must speak the input method protocol)");
     let im = manager.get_input_method(&seat, &qh, ());
+    // The floating box: a popup surface the compositor places at the text
+    // input and reveals while the input method is active.
+    let overlay = compositor.create_surface(&qh);
+    let popup = im.get_input_popup_surface(&overlay, &qh, ());
     let (width, height) = draw::geometry(&atlas);
     let pool =
         SlotPool::new((width * height * 4) as usize, &shm).expect("gameshell-ime: slot pool");
 
     let mut app = App {
-        compositor,
-        layer_shell,
         shm,
         pool,
         registry_state,
@@ -95,11 +89,14 @@ fn main() {
         ime: Ime::new(),
         im,
         im_keyboard: None,
+        popup: Some(popup),
+        overlay,
+        text_rect: None,
         done_serial: 0,
         demo: Demo::new(),
         echo: demo,
+        keys_logged: 0,
         atlas,
-        layer: None,
         dirty: false,
         frame_pending: false,
         exiting: false,
@@ -143,8 +140,6 @@ fn main() {
 }
 
 struct App {
-    compositor: CompositorState,
-    layer_shell: LayerShell,
     shm: Shm,
     pool: SlotPool,
     registry_state: RegistryState,
@@ -152,11 +147,16 @@ struct App {
     ime: Ime,
     im: ZwpInputMethodV2,
     im_keyboard: Option<ZwpInputMethodKeyboardGrabV2>,
+    /// The role object; the surface must outlive it (protocol requirement).
+    #[allow(dead_code)]
+    popup: Option<ZwpInputPopupSurfaceV2>,
+    overlay: wl_surface::WlSurface,
+    text_rect: Option<(i32, i32, i32, i32)>,
     done_serial: u32,
     demo: Demo,
     echo: bool,
+    keys_logged: u32,
     atlas: font::Atlas,
-    layer: Option<LayerSurface>,
     dirty: bool,
     frame_pending: bool,
     exiting: bool,
@@ -176,8 +176,9 @@ impl App {
                     self.im_keyboard = None;
                 }
                 Action::Grab => {}
-                Action::Show => self.show(qh),
-                Action::Hide => self.layer = None,
+                // The compositor shows and places the popup surface while the
+                // input method is active; nothing to create here.
+                Action::Show | Action::Hide => self.request_draw(qh),
                 Action::Inject(Inject::Char(ch)) => {
                     if self.echo {
                         eprint!("{ch}");
@@ -204,33 +205,13 @@ impl App {
         }
     }
 
-    fn show(&mut self, qh: &QueueHandle<App>) {
-        if self.layer.is_some() {
-            return;
-        }
-        let (width, height) = draw::geometry(&self.atlas);
-        let surface = self.compositor.create_surface(qh);
-        let layer = self
-            .layer_shell
-            .create_layer_surface(qh, surface, Layer::Bottom, Some("gameshell-ime"), None);
-        layer.set_layer(Layer::Bottom);
-        layer.set_anchor(Anchor::BOTTOM);
-        layer.set_margin(0, 0, MARGIN_BOTTOM, 0);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_size(width, height);
-        layer.commit();
-        self.layer = Some(layer);
-        self.request_draw(qh);
-    }
-
     fn request_draw(&mut self, qh: &QueueHandle<App>) {
         self.dirty = true;
-        if self.frame_pending || self.layer.is_none() {
+        if self.frame_pending {
             return;
         }
         self.frame_pending = true;
-        let surface = self.layer.as_ref().unwrap().wl_surface().clone();
-        surface.frame(qh, surface.clone());
+        self.overlay.frame(qh, self.overlay.clone());
     }
 
     fn paint(&mut self) {
@@ -239,7 +220,6 @@ impl App {
             return;
         }
         self.dirty = false;
-        let Some(layer) = self.layer.as_ref() else { return };
         let (width, height) = draw::geometry(&self.atlas);
         let stride = (width * 4) as i32;
         let Ok((buffer, canvas)) =
@@ -254,9 +234,9 @@ impl App {
             };
             draw::render(&self.ime.view(), &self.atlas, pixels);
         }
-        layer.wl_surface().damage_buffer(0, 0, width as i32, height as i32);
-        match buffer.attach_to(layer.wl_surface()) {
-            Ok(()) => layer.commit(),
+        self.overlay.damage_buffer(0, 0, width as i32, height as i32);
+        match buffer.attach_to(&self.overlay) {
+            Ok(()) => self.overlay.commit(),
             Err(err) => eprintln!("gameshell-ime: attaching the buffer failed: {err:?}"),
         }
     }
@@ -298,13 +278,16 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
         match event {
             // A text input took focus: switch the IME on and grab the keyboard.
             im::Event::Activate => {
+                eprintln!("gameshell-ime: activate");
                 let actions = state.ime.activate();
                 if !actions.is_empty() {
                     state.apply(qh, actions);
                 }
             }
-            // The text input went away: release the keyboard and hide.
+            // The text input went away: release the keyboard and hide, so the
+            // grab does not swallow input aimed at something else.
             im::Event::Deactivate => {
+                eprintln!("gameshell-ime: deactivate");
                 let actions = state.ime.deactivate();
                 if !actions.is_empty() {
                     state.apply(qh, actions);
@@ -316,6 +299,25 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 state.exiting = true;
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpInputPopupSurfaceV2, ()> for App {
+    fn event(
+        state: &mut App,
+        _proxy: &ZwpInputPopupSurfaceV2,
+        event: im_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<App>,
+    ) {
+        if let im_popup::Event::TextInputRectangle { x, y, width, height } = event {
+            let rect = (x, y, width, height);
+            if state.text_rect != Some(rect) {
+                eprintln!("gameshell-ime: text input rectangle {x} {y} {width} {height}");
+                state.text_rect = Some(rect);
+            }
         }
     }
 }
@@ -335,7 +337,15 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 WEnum::Value(wl_keyboard::KeyState::Released) => 0,
                 _ => 1,
             };
-            let actions = state.ime.key(key as u16, value);
+            let code = key as u16;
+            // Diagnostics: the toggle keys matter most on the device; keep the
+            // first keys of a session visible too.
+            let notable = matches!(code, key::L1 | key::R1 | key::B | key::A);
+            if notable || state.keys_logged < 10 {
+                eprintln!("gameshell-ime: key {code} value {value}");
+            }
+            state.keys_logged += 1;
+            let actions = state.ime.key(code, value);
             state.apply(qh, actions);
         }
     }
@@ -389,23 +399,6 @@ impl CompositorHandler for App {
     }
 }
 
-impl LayerShellHandler for App {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
-        self.layer = None;
-    }
-
-    fn configure(
-        &mut self,
-        _conn: &Connection,
-        qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
-        _configure: LayerSurfaceConfigure,
-        _serial: u32,
-    ) {
-        self.request_draw(qh);
-    }
-}
-
 impl OutputHandler for App {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
@@ -451,7 +444,6 @@ impl ShmHandler for App {
 }
 
 delegate_compositor!(App);
-delegate_layer!(App);
 delegate_output!(App);
 delegate_shm!(App);
 delegate_registry!(App);
