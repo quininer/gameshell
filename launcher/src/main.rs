@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Icons are decoded only for the visible tiles plus this many tiles on each
 /// side of the selection; icons outside that window are dropped again.
@@ -124,7 +124,6 @@ struct StatusMonitor {
     battery: slint::Timer,
     volume_pid: Arc<AtomicU32>,
     volume_running: Arc<AtomicBool>,
-    volume_sink: Arc<AtomicU32>,
     wifi_pid: Arc<AtomicU32>,
     wifi_running: Arc<AtomicBool>,
 }
@@ -137,7 +136,6 @@ impl StatusMonitor {
             battery: slint::Timer::default(),
             volume_pid: Arc::new(AtomicU32::new(0)),
             volume_running: Arc::new(AtomicBool::new(false)),
-            volume_sink: Arc::new(AtomicU32::new(0)),
             wifi_pid: Arc::new(AtomicU32::new(0)),
             wifi_running: Arc::new(AtomicBool::new(false)),
         }
@@ -146,15 +144,10 @@ impl StatusMonitor {
     fn start(&self) {
         self.tick_clock();
         self.update_battery();
-        if let Some(ui) = self.ui.upgrade() {
-            refresh_default_sink(&self.volume_sink, &ui);
-        }
         let weak = self.ui.clone();
-        let sink = self.volume_sink.clone();
-        self.battery.start(slint::TimerMode::Repeated, Duration::from_secs(60), move || {
+        self.battery.start(slint::TimerMode::Repeated, Duration::from_secs(20), move || {
             let Some(ui) = weak.upgrade() else { return };
             update_battery(&ui);
-            refresh_default_sink(&sink, &ui);
         });
         self.start_volume();
         self.start_wifi();
@@ -230,41 +223,38 @@ impl StatusMonitor {
         );
     }
 
-    /// Follow `pw-cli info all --monitor` so volume and mute react immediately;
-    /// only property updates of the default sink's node are applied.
+    /// Follow `pw-cli info all --monitor` as a change trigger; the value is
+    /// re-queried with `wpctl get-volume`, which always resolves the current
+    /// default sink.
     fn start_volume(&self) {
         if self.volume_running.swap(true, Ordering::SeqCst) {
             return;
         }
         let ui_weak = self.ui.clone();
-        let sink = self.volume_sink.clone();
-        let mut trace = VolumeTrace::default();
+        let mut previous: Option<Instant> = None;
+        let mut skipping = true;
         follow_lines(
             // pw-cli block-buffers stdout when it is a pipe.
             &["stdbuf", "-oL", "pw-cli", "info", "all", "--monitor"],
             self.volume_pid.clone(),
             self.volume_running.clone(),
             move |line| {
-                let Some(event) = trace.feed(line) else { return };
-                if sink.load(Ordering::SeqCst) == 0 && trace.node != 0 {
-                    // The default sink was unresolved at start; retry now so
-                    // the first events are not dropped until the 60s tick.
-                    if let Some(id) = read_default_sink() {
-                        sink.store(id, Ordering::SeqCst);
+                if skipping {
+                    // The initial `info all` dump arrives as a burst; once a
+                    // line is more than half a second late the dump is over.
+                    let now = Instant::now();
+                    if let Some(prev) = previous {
+                        if now.duration_since(prev) > Duration::from_millis(500) {
+                            skipping = false;
+                            requery_volume(&ui_weak);
+                        }
                     }
-                }
-                if trace.node == 0 || trace.node != sink.load(Ordering::SeqCst) {
+                    previous = Some(now);
                     return;
                 }
-                let weak = ui_weak.clone();
-                slint::invoke_from_event_loop(move || {
-                    let Some(ui) = weak.upgrade() else { return };
-                    match event {
-                        VolumeEvent::Volume(volume) => ui.set_volume(volume),
-                        VolumeEvent::Muted(muted) => ui.set_volume_muted(muted),
-                    }
-                })
-                .ok();
+                if line.trim_start().starts_with("id: ") {
+                    requery_volume(&ui_weak);
+                }
             },
         );
     }
@@ -398,78 +388,15 @@ fn update_volume(ui: &Main) {
     ui.set_volume_muted(muted);
 }
 
-/// The default audio sink node id from `wpctl list audio sinks`.
-fn read_default_sink() -> Option<u32> {
-    let out = Command::new("wpctl")
-        .args(["list", "audio", "sinks"])
-        .output()
-        .ok()?;
-    for line in str::from_utf8(&out.stdout).ok()?.lines() {
-        let mut fields = line.split('\t');
-        let (Some(id), Some(_), Some(_), Some(default)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if default.starts_with('*') {
-            return id.parse().ok();
+/// Re-query the default sink volume on the UI thread.
+fn requery_volume(weak: &slint::Weak<Main>) {
+    let weak = weak.clone();
+    slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.upgrade() {
+            update_volume(&ui);
         }
-    }
-    None
-}
-
-/// Re-resolve the default sink and reseed the UI when it changed, so a sink
-/// switch is picked up before the new node's first pw-cli update.
-fn refresh_default_sink(sink: &Arc<AtomicU32>, ui: &Main) {
-    let Some(id) = read_default_sink() else { return };
-    if sink.swap(id, Ordering::SeqCst) != id {
-        update_volume(ui);
-    }
-}
-
-enum VolumeEvent {
-    Volume(f32),
-    Muted(bool),
-}
-
-/// Streaming parser for `pw-cli info all --monitor` output: tracks which
-/// object a property block belongs to and reports audio node volume changes.
-#[derive(Default)]
-struct VolumeTrace {
-    node: u32,
-    is_node: bool,
-}
-
-impl VolumeTrace {
-    fn feed(&mut self, line: &str) -> Option<VolumeEvent> {
-        // Property lines carry a change mark ('*' or ' ') before the tabs.
-        let line = line.trim_start_matches(['*', ' ', '\t']);
-        if let Some(id) = line.strip_prefix("id: ") {
-            self.node = id.parse().ok()?;
-            self.is_node = false;
-            return None;
-        }
-        if let Some(kind) = line.strip_prefix("type: ") {
-            self.is_node = kind.starts_with("PipeWire:Interface:Node/");
-            return None;
-        }
-        if !self.is_node {
-            return None;
-        }
-        if let Some(value) = line.strip_prefix("Audio/volume = \"") {
-            let value = value.strip_suffix('"')?;
-            return value.parse().ok().map(VolumeEvent::Volume);
-        }
-        if let Some(value) = line.strip_prefix("mute = \"") {
-            let value = value.strip_suffix('"')?;
-            return match value {
-                "true" => Some(VolumeEvent::Muted(true)),
-                "false" => Some(VolumeEvent::Muted(false)),
-                _ => None,
-            };
-        }
-        None
-    }
+    })
+    .ok();
 }
 
 /// The filled wifi bars: 0..4 by signal strength, 0 while disconnected.
@@ -618,6 +545,10 @@ fn icon_window(selected: usize, count: usize) -> (usize, usize) {
 
 /// Drop the icons outside the window around the selection and decode the
 /// missing ones inside it off the event loop.
+/// Bumped whenever the icon set is discarded or replaced, so icon loads
+/// started before that do not write stale images back.
+static ICON_GEN: AtomicU32 = AtomicU32::new(0);
+
 fn load_window(ui: &Main, session: &Session) {
     let (first, last) = icon_window(session.selected, session.apps.len());
     let mut apps = rows(&ui.get_apps());
@@ -646,12 +577,16 @@ fn load_window(ui: &Main, session: &Session) {
         .map(|index| (index, session.apps[index].icon_path.clone().unwrap()))
         .collect();
     let ui_weak = ui.as_weak();
+    let gen = ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = thread::Builder::new().stack_size(512 * 1024).spawn(move || {
         let loaded: Vec<(usize, icon::Raster)> = work
             .iter()
             .filter_map(|(index, path)| icon::load(path).map(|raster| (*index, raster)))
             .collect();
         let _ = slint::invoke_from_event_loop(move || {
+            if ICON_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
             let Some(ui) = ui_weak.upgrade() else { return };
             apply_loaded(&ui, &loaded, first, last);
         });
@@ -672,6 +607,7 @@ fn apply_loaded(ui: &Main, loaded: &[(usize, icon::Raster)], first: usize, last:
 }
 
 fn free_icons(ui: &Main) {
+    ICON_GEN.fetch_add(1, Ordering::SeqCst);
     let mut apps = rows(&ui.get_apps());
     let mut freed = false;
     for app in &mut apps {
@@ -782,27 +718,6 @@ mod tests {
             })
             .collect();
         apply_loaded(ui, &loaded, first, last);
-    }
-
-    #[test]
-    fn volume_trace() {
-        let mut trace = VolumeTrace::default();
-        assert!(trace.feed("\tid: 42").is_none());
-        assert!(!trace.is_node);
-        assert!(trace.feed("\ttype: PipeWire:Interface:Node/3").is_none());
-        assert!(trace.is_node);
-        assert!(matches!(
-            trace.feed("*\t\tAudio/volume = \"0.550000\""),
-            Some(VolumeEvent::Volume(volume)) if (volume - 0.55).abs() < f32::EPSILON
-        ));
-        assert!(matches!(
-            trace.feed(" \t\tmute = \"true\""),
-            Some(VolumeEvent::Muted(true))
-        ));
-        // Device property blocks must not be reported as node volume.
-        assert!(trace.feed("\tid: 7").is_none());
-        assert!(trace.feed("\ttype: PipeWire:Interface:Device/3").is_none());
-        assert!(trace.feed("*\t\tAudio/volume = \"0.2\"").is_none());
     }
 
     fn save_snapshot(ui: &Main, name: &str) {
